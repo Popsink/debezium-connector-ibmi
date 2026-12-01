@@ -86,6 +86,8 @@ public class RetrieveJournal {
     private int offset = -1;
     private JournalProcessedPosition position;
     private MoreData moreData = null;
+    /** the last call read its range to the end and that range ended at the journal head */
+    private boolean reachedHead;
     private long totalTransferred = 0;
     private AtomicReference<Job> ibmiJob = new AtomicReference<>();
     private final BlockFetcher fetcher;
@@ -151,6 +153,7 @@ public class RetrieveJournal {
      *                   to capture this and log an error as we may have missed data
      */
     public RetrievalState retrieveJournal(JournalProcessedPosition previousPosition) throws Exception {
+        reachedHead = false;
         final Prefetch pending = prefetch;
         prefetch = null;
         if (pending != null) {
@@ -353,6 +356,7 @@ public class RetrieveJournal {
         // only set again when this call comes back with more data left in the range, so anything going wrong
         // here means the next call recalculates the range
         this.moreData = null;
+        this.reachedHead = false;
 
         // will return data for both first entry and last entry
         // but call fails if start == end
@@ -453,6 +457,7 @@ public class RetrieveJournal {
             this.position.setPosition(block.end());
         }
         final MoreData more = moreDataAfter(header, block.range());
+        reachedHead = more == null && journalReceivers.endsAtHead(block.range());
         if (more == null) {
             return RetrievalState.Success;
         }
@@ -497,6 +502,15 @@ public class RetrieveJournal {
     public boolean prefetchInFlight() {
         final Prefetch pending = prefetch;
         return pending != null && !pending.task().isDone();
+    }
+
+    /**
+     * Whether the last call caught up with the journal head: it returned {@link RetrievalState#Success} for a
+     * range that ended at the head. A {@code Success} that is not at the head finished a range cut short at
+     * {@code max.entries} or at the end of a receiver, and the next range follows straight on.
+     */
+    public boolean reachedHead() {
+        return reachedHead;
     }
 
     /** What the last call took on the wire. */

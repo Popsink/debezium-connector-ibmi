@@ -298,6 +298,11 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
         return as400;
     }
 
+    /** Whether the last {@link #getJournalEntries} read up to the journal head, see {@link RetrieveJournal#reachedHead()}. */
+    public boolean reachedJournalHead() {
+        return retrieveJournal != null && retrieveJournal.reachedHead();
+    }
+
     /** Empty when the journal could not be resolved at startup. */
     public Optional<JournalInfo> getJournalInfo() {
         return Optional.ofNullable(journalInfo);

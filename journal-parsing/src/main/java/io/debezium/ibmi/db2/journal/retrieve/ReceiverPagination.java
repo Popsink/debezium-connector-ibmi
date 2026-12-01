@@ -27,6 +27,8 @@ public class ReceiverPagination {
     private final BigInteger maxServerSideEntriesBI;
     private DetailedJournalReceiver cachedEndPosition;
     private List<DetailedJournalReceiver> cachedReceivers = null;
+    /** the journal head the last range was resolved against; null before the first one, or when the probe cut it short */
+    private JournalPosition head;
 
     ReceiverPagination(JournalInfoRetrieval journalInfoRetrieval, int maxServerSideEntries, JournalInfo journalInfo) {
         this.journalInfoRetrieval = journalInfoRetrieval;
@@ -37,9 +39,20 @@ public class ReceiverPagination {
     Optional<PositionRange> findRange(AS400 as400, JournalProcessedPosition startPosition) throws Exception {
         final Optional<DetailedJournalReceiver> endPositionOpt = journalInfoRetrieval.getDelayedDetailedJournalReceiver(as400, journalInfo);
         if (endPositionOpt.isPresent()) {
+            // a proven head the probe's buffer cut short is not where the readable journal ends
+            head = journalInfoRetrieval.headCutShort(journalInfo) ? null : JournalPosition.endPosition(endPositionOpt.get());
             return Optional.ofNullable(_findRange(as400, startPosition, endPositionOpt.get()));
         }
         return Optional.empty();
+    }
+
+    /**
+     * @return whether a range ends at the journal head it was resolved against, rather than short of it at
+     *         {@code max.entries} or at the end of an earlier receiver. A continuation of a range keeps its end,
+     *         so this holds for it too until the next range is resolved.
+     */
+    boolean endsAtHead(PositionRange range) {
+        return head != null && head.equals(range.end());
     }
 
     PositionRange _findRange(AS400 as400, JournalProcessedPosition startPosition, DetailedJournalReceiver endPosition) throws Exception {
