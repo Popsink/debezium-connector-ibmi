@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicReference;
@@ -66,6 +67,8 @@ public class RetrieveJournal {
     private static final JournalEntryType[] REQURED_ENTRY_TYPES = new JournalEntryType[]{ JournalEntryType.PT,
             JournalEntryType.PX, JournalEntryType.UP, JournalEntryType.UB, JournalEntryType.DL, JournalEntryType.DR,
             JournalEntryType.CT, JournalEntryType.CG, JournalEntryType.SC, JournalEntryType.CM };
+    /** commit entries belong to no file: a file filter drops them all unless they ignore it */
+    private static final Set<JournalCode> COMMIT_ENTRIES = Set.of(JournalCode.C);
     /** how many polls a refused range is recalculated for before the caller has to decide what it means */
     private static final int MAX_INVALID_RANGES = 5;
     private final FirstHeaderDecoder firstHeaderDecoder;
@@ -126,8 +129,10 @@ public class RetrieveJournal {
         builder = new ParameterListBuilder(config.textFactory());
         pointerHandles = new PointerHandles(config.pointerHandleThreshold());
         journalReceivers = new ReceiverPagination(journalRetrieval, config.maxServerSideEntries(), config.journalInfo());
-        // the head probe asks for no more than the read, or it needs *OBJEXIST on the journal (issue #5680)
-        journalRetrieval.filterHeadProbe(config.filtering() ? config.includeFiles() : List.of());
+        // the head probe asks for no more than the read, or it needs *OBJEXIST on the journal (issue #5680).
+        // Under transaction management it stays unfiltered: a probe restricted to the captured files would
+        // end the range before the commit entry closing their last transaction
+        journalRetrieval.filterHeadProbe(config.filtering() && !config.transactions() ? config.includeFiles() : List.of());
 
         builder.withJournal(config.journalInfo().journalName(), config.journalInfo().journalLibrary());
     }
@@ -375,6 +380,21 @@ public class RetrieveJournal {
     record Block(byte[] outputData, FirstHeader header, JournalProcessedPosition end, PositionRange range, String job) {
     }
 
+    /** The parameters of the call reading {@code range}. */
+    ProgramParameter[] readParameters(PositionRange range) {
+        builder.init();
+        builder.withBufferLenth(config.journalBufferSize());
+        builder.filterJournalEntryType(REQURED_ENTRY_TYPES);
+        final boolean fileFiltered = config.filtering() && !config.includeFiles().isEmpty();
+        // a transaction-buffered source needs the boundaries of every transaction touching its files
+        builder.filterJournalCodes(REQUIRED_JOURNAL_CODES, fileFiltered && config.transactions() ? COMMIT_ENTRIES : Set.of());
+        if (fileFiltered) {
+            builder.withFileFilters(config.includeFiles());
+        }
+        builder.withRange(range);
+        return builder.build();
+    }
+
     /** Runs the call. Touches none of the block being read; {@code as400} is resolved by the caller. */
     Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range) throws Exception {
         // TODO end could be optional for filtering or use same mechanism as non
@@ -383,15 +403,7 @@ public class RetrieveJournal {
 
         final ServiceProgramCall spc = new ServiceProgramCall(as400);
         spc.getServerJob().setLoggingLevel(0);
-        builder.init();
-        builder.withBufferLenth(config.journalBufferSize());
-        builder.filterJournalEntryType(REQURED_ENTRY_TYPES);
-        builder.filterJournalCodes(REQUIRED_JOURNAL_CODES);
-        if (config.filtering() && !config.includeFiles().isEmpty()) {
-            builder.withFileFilters(config.includeFiles());
-        }
-        builder.withRange(range);
-        final ProgramParameter[] parameters = builder.build();
+        final ProgramParameter[] parameters = readParameters(range);
 
         spc.setProgram(JournalInfoRetrieval.JOURNAL_SERVICE_LIB, parameters);
         spc.setProcedureName("QjoRetrieveJournalEntries");

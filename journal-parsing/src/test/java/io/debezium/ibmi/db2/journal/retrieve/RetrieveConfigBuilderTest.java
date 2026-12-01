@@ -6,6 +6,10 @@
 package io.debezium.ibmi.db2.journal.retrieve;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
+import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
 
@@ -47,5 +51,16 @@ class RetrieveConfigBuilderTest {
     void prefetchIsOnByDefaultAndCanBeSwitchedOff() {
         assertEquals(true, new RetrieveConfigBuilder().build().prefetch());
         assertEquals(false, new RetrieveConfigBuilder().withPrefetch(false).build().prefetch());
+    }
+
+    /** QjoRetrieveJournalEntries takes 1 to 300 files on key 16: 300 keep the filter, 301 read the whole journal. */
+    @Test
+    void keepsUpTo300FilesAndDropsTheFilterBeyond() {
+        assertEquals(300, new RetrieveConfigBuilder().withIncludeFiles(files(300)).build().includeFiles().size());
+        assertTrue(new RetrieveConfigBuilder().withIncludeFiles(files(301)).build().includeFiles().isEmpty());
+    }
+
+    private static List<FileFilter> files(int count) {
+        return IntStream.range(0, count).mapToObj(i -> new FileFilter("LIB", "T" + i)).toList();
     }
 }
