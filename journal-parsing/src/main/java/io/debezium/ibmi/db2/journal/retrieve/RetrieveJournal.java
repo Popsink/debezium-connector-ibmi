@@ -65,7 +65,7 @@ public class RetrieveJournal {
             JournalCode.C };
     private static final JournalEntryType[] REQURED_ENTRY_TYPES = new JournalEntryType[]{ JournalEntryType.PT,
             JournalEntryType.PX, JournalEntryType.UP, JournalEntryType.UB, JournalEntryType.DL, JournalEntryType.DR,
-            JournalEntryType.CT, JournalEntryType.CG, JournalEntryType.SC, JournalEntryType.CM };
+            JournalEntryType.CT, JournalEntryType.CG, JournalEntryType.SC, JournalEntryType.CM, JournalEntryType.RB };
     /** how many polls a refused range is recalculated for before the caller has to decide what it means */
     private static final int MAX_INVALID_RANGES = 5;
     private final FirstHeaderDecoder firstHeaderDecoder;
