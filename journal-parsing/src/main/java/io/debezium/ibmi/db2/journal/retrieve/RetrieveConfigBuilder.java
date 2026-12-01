@@ -33,6 +33,7 @@ public class RetrieveConfigBuilder {
     private long pointerHandleThreshold = PointerHandles.DEFAULT_THRESHOLD;
     private boolean filtering;
     private boolean prefetch = true;
+    private boolean transactions;
 
     public RetrieveConfigBuilder() {
     }
@@ -92,7 +93,7 @@ public class RetrieveConfigBuilder {
 
     public RetrieveConfigBuilder withIncludeFiles(List<FileFilter> includeFiles) {
         if (includeFiles != null) {
-            if (includeFiles.size() < 300) {
+            if (includeFiles.size() <= 300) {
                 this.includeFiles = includeFiles;
             }
             else {
@@ -131,8 +132,17 @@ public class RetrieveConfigBuilder {
         return this;
     }
 
+    /**
+     * Whether the source buffers transactions ({@code transaction.management}): a file-filtered read then still
+     * keeps every commit entry, which belongs to no file, and the head probe stays unfiltered - see {@link RetrieveJournal}.
+     */
+    public RetrieveConfigBuilder withTransactions(boolean transactions) {
+        this.transactions = transactions;
+        return this;
+    }
+
     public RetrieveConfig build() {
         return new RetrieveConfig(as400, textFactory, journalInfo, journalBufferSize, filtering, filterCodes, includeFiles, maxServerSideEntries, dumpFolder,
-                pointerHandleThreshold, prefetch);
+                pointerHandleThreshold, prefetch, transactions);
     }
 }
