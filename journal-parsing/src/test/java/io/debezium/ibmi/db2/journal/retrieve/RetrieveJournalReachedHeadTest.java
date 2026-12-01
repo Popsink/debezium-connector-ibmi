@@ -60,7 +60,7 @@ class RetrieveJournalReachedHeadTest {
         final RetrieveConfig config = new RetrieveConfigBuilder().withAs400(() -> mock(AS400.class))
                 .withJournalInfo(new JournalInfo("JRN", "LIB", false)).withPrefetch(false)
                 .withMaxServerSideEntries(maxServerSideEntries).build();
-        return new RetrieveJournal(config, journalInfoRetrieval, (as400, from, range) -> {
+        return new RetrieveJournal(config, journalInfoRetrieval, (as400, from, range, bufferLength) -> {
             ranges.add(range);
             final JournalProcessedPosition end = new JournalProcessedPosition(range.end(), Instant.EPOCH, true);
             return new Block(new byte[0], answers.remove(), end, range, "123456/QUSER/QZRCSRVS");

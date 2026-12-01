@@ -67,7 +67,7 @@ class RetrieveJournalReadCriteriaTest {
         final RetrieveConfig config = new RetrieveConfigBuilder().withAs400(() -> mock(AS400.class)).withTextFactory(EBCDIC)
                 .withJournalInfo(new JournalInfo("JRN", "LIB", false)).withServerFiltering(true).withTransactions(transactions)
                 .withIncludeFiles(files).withPointerHandleThreshold(1L).build();
-        return new RetrieveJournal(config, mock(JournalInfoRetrieval.class)).readParameters(RANGE)[4].getInputData();
+        return new RetrieveJournal(config, mock(JournalInfoRetrieval.class)).readParameters(RANGE, ParameterListBuilder.DEFAULT_JOURNAL_BUFFER_SIZE)[4].getInputData();
     }
 
     private static String text(byte[] bytes) {

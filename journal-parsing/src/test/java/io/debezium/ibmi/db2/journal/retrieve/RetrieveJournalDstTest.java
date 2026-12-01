@@ -76,7 +76,7 @@ class RetrieveJournalDstTest {
         final RetrieveConfig config = new RetrieveConfigBuilder().withAs400(() -> as400)
                 .withTextFactory(As400TextFactory.forCcsid(37))
                 .withJournalInfo(new JournalInfo("JRN", "LIB", false)).build();
-        return new RetrieveJournal(config, mock(JournalInfoRetrieval.class), (system, from, range) -> block(range),
+        return new RetrieveJournal(config, mock(JournalInfoRetrieval.class), (system, from, range, bufferLength) -> block(range),
                 clock::get, qutcoffset);
     }
 

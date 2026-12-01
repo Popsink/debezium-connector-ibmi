@@ -86,9 +86,10 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
      * A field for the size of buffer for fetching journal entries default 65535 (should not be smaller)
      */
     public static final Field BUFFER_SIZE = Field.create("buffer.size", "journal buffer size",
-            "size of buffer for fetching journal entries default 131072 (should not be smaller). A call takes "
-                    + "longer the bigger it is, so raise max.journal.timeout with it; with journal.prefetch two buffers "
-                    + "can be live at once.",
+            "the largest buffer a call for journal entries may ask for, default 131072 (should not be smaller). Calls "
+                    + "start at 131072 bytes; after a call that came back full the next asks for this much, otherwise for "
+                    + "twice what the last one returned. A call takes longer the bigger it is, so raise "
+                    + "max.journal.timeout with it; with journal.prefetch two buffers can be live at once.",
             "131072");
 
     /**
@@ -233,7 +234,7 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
     public static final Field JOURNAL_PREFETCH = Field.create("journal.prefetch",
             "fetch the next journal block while the current one is dispatched",
             "Fetch the next block of journal entries in the background while the current one is decoded and "
-                    + "dispatched, at the cost of a second buffer of buffer.size bytes. Set to false to read one block at a time.",
+                    + "dispatched, at the cost of a second buffer of up to buffer.size bytes. Set to false to read one block at a time.",
             DEFAULT_JOURNAL_PREFETCH);
 
     public static final boolean DEFAULT_DDS_KEY_REQUIRE_UNIQUE = true;
