@@ -35,7 +35,7 @@ class RetrieveJournalObjectLockedTest {
     private final RetrieveJournal retrieveJournal = new RetrieveJournal(
             new RetrieveConfigBuilder().withAs400(() -> mock(AS400.class))
                     .withJournalInfo(new JournalInfo("JRN", "LIB", false)).withPrefetch(false).build(),
-            mock(JournalInfoRetrieval.class), (as400, from, range) -> {
+            mock(JournalInfoRetrieval.class), (as400, from, range, bufferLength) -> {
                 throw new UnsupportedOperationException("not called");
             });
 

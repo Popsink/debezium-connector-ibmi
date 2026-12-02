@@ -293,8 +293,12 @@ names the table and `errors.tolerance=all`; with `all` it is dropped from the sn
 The journal is read a block at a time with `QjoRetrieveJournalEntries`; a call takes longer the more
 bytes it returns (about 3 MB/s on a good link, under 300 KB/s seen in production).
 
-* `buffer.size` (default 131072): bytes one call may return. A block that comes back full
-  (`MORE_DATA_NEW_OFFSET` in the diagnostics) means the buffer, not the journal, ran out.
+* `buffer.size` (default 131072): the most bytes one call may return. A block that comes back full
+  (`MORE_DATA_NEW_OFFSET` in the diagnostics) means the buffer, not the journal, ran out. Calls start
+  at 131072 bytes; after a call that came back full the next asks for all of `buffer.size`, otherwise
+  for twice what the last one returned, never under 131072 (`next buffer` in the diagnostics). The host
+  spends CPU in proportion to the size asked for, not to what comes back, so a burst is read at
+  `buffer.size` while a source that keeps up asks for little.
 * `max.journal.timeout` (default 60000 ms): how long the streaming thread may go without progress,
   which bounds one call. A buffer that cannot be filled within it never delivers, so raise the two
   together (16 MiB at 300 KB/s needs about 60 s; give it 120 s).
