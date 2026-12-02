@@ -5,6 +5,8 @@
  */
 package io.debezium.connector.db2as400.metrics;
 
+import java.util.Map;
+
 import io.debezium.pipeline.metrics.StreamingChangeEventSourceMetricsMXBean;
 
 public interface As400ChangeEventSourceMetricsMXBean extends StreamingChangeEventSourceMetricsMXBean {
@@ -34,4 +36,13 @@ public interface As400ChangeEventSourceMetricsMXBean extends StreamingChangeEven
      * ({@link #getJournalBehind()}) shrinks, negative while it grows.
      */
     long getJournalClosingRate();
+
+    /**
+     * Text values in which control characters were replaced with {@code '?'} since the task started,
+     * snapshot included. The row and the column are delivered; only those characters are altered (#58).
+     */
+    long getSanitisedValues();
+
+    /** {@link #getSanitisedValues()} by {@code LIBRARY.TABLE.COLUMN}. */
+    Map<String, Long> getSanitisedValuesByColumn();
 }

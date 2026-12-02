@@ -6,8 +6,10 @@
 package io.debezium.ibmi.db2.journal.retrieve;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -120,6 +122,42 @@ class JournalInfoRetrievalVerifiedHeadTest {
 
         flushedUpTo(receiver, 100, 120, 110L);
         assertEquals(BigInteger.valueOf(110), end(retrieval.getDelayedDetailedJournalReceiver(as400, caching)));
+    }
+
+    /** as {@link #flushedUpTo}, saying whether the probe's buffer filled up before the flushed entries ran out */
+    private void flushedUpTo(JournalReceiver rcv, long from, long to, long newest, boolean bufferFull) throws Exception {
+        doAnswer(invocation -> {
+            retrieval.lastStretchCutShort = bufferFull;
+            return Optional.of(BigInteger.valueOf(newest));
+        }).when(retrieval).newestRetrievable(as400, caching, rcv, BigInteger.valueOf(from), BigInteger.valueOf(to));
+    }
+
+    /**
+     * A busy journal can flush more than one probe buffer between two polls: the head proven is then only as far
+     * as the buffer went, more is readable past it, and reaching it is not catching up (Popsink/data-plane#6818).
+     * Stopping at the cache is: what is past it cannot be read yet.
+     */
+    @Test
+    void aProvenHeadCutShortByTheProbeBufferIsReportedAsSuch() throws Exception {
+        live(head(100));
+        flushedUpTo(receiver, 100, 100, 100, false);
+        retrieval.getDelayedDetailedJournalReceiver(as400, caching);
+        assertFalse(retrieval.headCutShort(caching));
+
+        live(head(5000));
+        flushedUpTo(receiver, 101, 5000, 3000, true);
+        assertEquals(BigInteger.valueOf(3000), end(retrieval.getDelayedDetailedJournalReceiver(as400, caching)));
+        assertTrue(retrieval.headCutShort(caching));
+
+        flushedUpTo(receiver, 3001, 5000, 4800, false);
+        assertEquals(BigInteger.valueOf(4800), end(retrieval.getDelayedDetailedJournalReceiver(as400, caching)));
+        assertFalse(retrieval.headCutShort(caching), "stopped by the cache");
+
+        live(head(4800));
+        // proven up to live: no probe, and nothing left over from an earlier poll
+        retrieval.lastStretchCutShort = true;
+        retrieval.getDelayedDetailedJournalReceiver(as400, caching);
+        assertFalse(retrieval.headCutShort(caching));
     }
 
     @Test

@@ -91,6 +91,13 @@ public class JournalInfoRetrieval {
     private Map<JournalInfo, DelayedDetailedJournalReceiver> delayedCache = new HashMap<>();
     private final Map<JournalInfo, VerifiedHead> verifiedHeads = new HashMap<>();
     /**
+     * caching journals whose last resolved head is a proven head the probe's buffer stopped short of: more is
+     * readable past it, so a read that reaches it has not caught up
+     */
+    private final Set<JournalInfo> headsCutShort = new HashSet<>();
+    /** whether the last {@link #newestRetrievable} stretch filled its buffer with more flushed entries left */
+    boolean lastStretchCutShort; // package-private: set by the stubbed probe in tests
+    /**
      * the regime {@link #getDelayedDetailedJournalReceiver} last chose for the journal: a snapshot of
      * {@link #isJournalCaching}, taken once per resolved range, so that a flag read in between (by
      * {@link #getCurrentPosition} for instance) changes nothing until the next range is resolved
@@ -231,6 +238,7 @@ public class JournalInfoRetrieval {
      */
     public Optional<DetailedJournalReceiver> getDelayedDetailedJournalReceiver(AS400 as400, JournalInfo journalLib)
             throws Exception {
+        headsCutShort.remove(journalLib);
         DetailedJournalReceiver dr = getCurrentDetailedJournalReceiver(as400, journalLib);
         final String key = journalKey(journalLib.journalName(), journalLib.journalLibrary());
         if (cachingRegime(journalLib) && !probeRefused.contains(key)) {
@@ -317,6 +325,9 @@ public class JournalInfoRetrieval {
                         newest.get());
             }
             state.proven = live.withEnd(newest.get());
+            if (lastStretchCutShort) {
+                headsCutShort.add(journal);
+            }
             return Optional.of(state.proven);
         }
         if (state.proven == null) {
@@ -325,6 +336,15 @@ public class JournalInfoRetrieval {
         }
         log.debug("journal head {} is still in the cache, reading up to the proven head {}", live.end(), state.proven.end());
         return Optional.of(state.proven);
+    }
+
+    /**
+     * Whether the head {@link #getDelayedDetailedJournalReceiver} last resolved for the journal was cut short by
+     * the probe's buffer ({@link #RANGE_PROBE_BUFFER}) rather than stopped by the cache: entries past it are
+     * already readable, so a read that reaches it has not caught up and the next one should follow at once.
+     */
+    public boolean headCutShort(JournalInfo journal) {
+        return headsCutShort.contains(journal);
     }
 
     private static boolean isProvenUpTo(DetailedJournalReceiver proven, DetailedJournalReceiver head) {
@@ -341,6 +361,7 @@ public class JournalInfoRetrieval {
     Optional<BigInteger> newestRetrievable(AS400 as400, JournalInfo journal, JournalReceiver receiver, BigInteger from,
                                            BigInteger to)
             throws Exception {
+        lastStretchCutShort = false;
         final Optional<byte[]> data = retrieveStretch(as400, journal, receiver, from, to, RANGE_PROBE_BUFFER);
         if (data.isEmpty()) {
             return Optional.empty();
@@ -357,6 +378,9 @@ public class JournalInfoRetrieval {
         for (int i = 1; i < entries; i++) {
             offset += decodeInt(block, offset);
         }
+        // continuation indicator at 12, as in RJNE0200: set only when the buffer filled up, not when the
+        // server stopped at the cache (issue #103)
+        lastStretchCutShort = "1".equals(as400Text1.toObject(block, 12));
         return Optional.of(decodeBigIntFromString(block, offset + 16));
     }
 

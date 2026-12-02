@@ -103,7 +103,8 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
                     .withJournalBufferSize(config.getJournalBufferSize())
                     .withJournalInfo(journalInfo)
                     .withMaxServerSideEntries(config.getMaxServerSideEntries())
-                    .withServerFiltering(!transactionMgt)
+                    .withServerFiltering(true)
+                    .withTransactions(transactionMgt)
                     .withIncludeFiles(resolved.includes()).withDumpFolder(config.diagnosticsFolder())
                     .withPointerHandleThreshold(config.getPointerHandleThreshold())
                     .withPrefetch(config.isJournalPrefetchEnabled())
@@ -348,6 +349,11 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
         return as400;
     }
 
+    /** Whether the last {@link #getJournalEntries} read up to the journal head, see {@link RetrieveJournal#reachedHead()}. */
+    public boolean reachedJournalHead() {
+        return retrieveJournal != null && retrieveJournal.reachedHead();
+    }
+
     /** Empty when the journal could not be resolved at startup. */
     public Optional<JournalInfo> getJournalInfo() {
         return Optional.ofNullable(journalInfo);
@@ -498,9 +504,9 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
                     position.isOffsetSet() ? position.getOffset() : null, behind, bufferFull);
             final FirstHeader header = retrieveJournal.getFirstHeader();
             log.info("Current position diagnostics last call {}, header {}, behind {}, parked on receiver {} at offset {}, "
-                    + "current receiver {}, last block rpc {}ms waited {}ms consumed {}ms, small call {}ms, {}, "
+                    + "current receiver {}, next buffer {} bytes, last block rpc {}ms waited {}ms consumed {}ms, small call {}ms, {}, "
                     + "lag growth samples {}, {}", state, header, behind, position.getReceiver(), position.getOffset(),
-                    currentReceiver, retrieveJournal.lastRpcMs(), retrieveJournal.lastWaitMs(), lastConsumedMs,
+                    currentReceiver, retrieveJournal.bufferSize(), retrieveJournal.lastRpcMs(), retrieveJournal.lastWaitMs(), lastConsumedMs,
                     smallCallMs, describeLink(header == null ? 0 : header.totalBytes(), retrieveJournal.lastRpcMs(), smallCallMs),
                     growthSamples, rates);
             if (growthSamples >= CatchUpTrend.WARN_AFTER) {

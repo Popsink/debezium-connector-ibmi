@@ -34,10 +34,15 @@ import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.notification.NotificationService;
 import io.debezium.pipeline.source.SnapshottingTask;
 import io.debezium.pipeline.source.spi.SnapshotProgressListener;
+import io.debezium.pipeline.spi.ChangeRecordEmitter;
+import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.spi.SnapshotResult;
+import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.RelationalSnapshotChangeEventSource;
+import io.debezium.relational.SnapshotChangeRecordEmitter;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
+import io.debezium.schema.DataCollectionSchema;
 import io.debezium.schema.SchemaChangeEvent;
 import io.debezium.schema.SchemaChangeEvent.SchemaChangeEventType;
 import io.debezium.snapshot.SnapshotterService;
@@ -246,6 +251,7 @@ public class As400SnapshotChangeEventSource
         if (connectorConfig.skipUncapturableTables()) {
             dropMemberlessFiles(tables);
         }
+        logUnresolvedIncludeListEntries(tables);
         return tables;
     }
 
@@ -285,11 +291,15 @@ public class As400SnapshotChangeEventSource
      * "Adding table" lines and the rest showed up in neither direction, so the only way to tell "never
      * captured because it does not exist" from "captured fine" was to diff the configured list against the
      * log by hand. Nothing about which tables are captured changes here.
+     * <p>
+     * The entries are matched against the tables discovered on the source, not against the snapshot's captured
+     * tables: a blocking (ad-hoc) snapshot narrows those to the requested tables, and every other entry was then
+     * named as non-existent, including a table exported seconds earlier (#73).
      */
-    private void logUnresolvedIncludeListEntries(Set<TableId> capturedTables) {
+    private void logUnresolvedIncludeListEntries(Set<TableId> discoveredTables) {
         final Map<String, Predicate<TableId>> matchers = connectorConfig.getTableIncludeListMatchers();
         final List<String> unresolved = matchers.entrySet().stream()
-                .filter(entry -> capturedTables.stream().noneMatch(entry.getValue()))
+                .filter(entry -> discoveredTables.stream().noneMatch(entry.getValue()))
                 .map(Map.Entry::getKey)
                 .toList();
         if (!unresolved.isEmpty()) {
@@ -356,8 +366,6 @@ public class As400SnapshotChangeEventSource
             throws Exception {
         final Set<String> schemas = snapshotContext.capturedTables.stream().map(TableId::schema)
                 .collect(Collectors.toSet());
-
-        logUnresolvedIncludeListEntries(snapshotContext.capturedTables);
 
         // reading info only for the schemas we're interested in as per the set of
         // captured tables;
@@ -435,7 +443,11 @@ public class As400SnapshotChangeEventSource
         }
         catch (SQLException e) {
             final String hint = switch (e.getErrorCode()) {
-                case -204 -> " (SQL0204: the physical file may have no member, or the table was dropped after discovery)";
+                case -204 -> connectorConfig.skipUncapturableTables()
+                        ? " (SQL0204: the physical file may have no member, or the table was dropped after discovery)"
+                        : " (SQL0204: the physical file may have no member - set " + As400ConnectorConfig.ERRORS_TOLERANCE.name()
+                                + "=all to skip memberless files, or remove it from table.include.list - "
+                                + "or the table was dropped after discovery)";
                 case -551, -552 -> " (SQL0551/SQL0552: the connecting user profile is not authorized to the table)";
                 case -913 -> " (SQL0913: the object is locked - a save or reorganize may be running)";
                 default -> "";
@@ -482,5 +494,35 @@ public class As400SnapshotChangeEventSource
     protected As400OffsetContext copyOffset(
                                             RelationalSnapshotContext<As400Partition, As400OffsetContext> snapshotContext) {
         return new Loader(connectorConfig).load(snapshotContext.offset.getOffset());
+    }
+
+    @Override
+    protected ChangeRecordEmitter<As400Partition> getChangeRecordEmitter(As400Partition partition, As400OffsetContext offset,
+                                                                         TableId tableId, Object[] row, Instant timestamp) {
+        offset.event(tableId, timestamp);
+        return new AttributedSnapshotRecordEmitter(partition, offset, row, getClock(), connectorConfig,
+                RowAttribution.ofSnapshot(tableId));
+    }
+
+    /**
+     * A snapshot row whose values, if a converter alters one, are reported against their table (#58). Used by
+     * the initial and blocking snapshots here, and by the incremental one in
+     * {@link As400IncrementalSnapshotChangeEventSource}.
+     */
+    static final class AttributedSnapshotRecordEmitter extends SnapshotChangeRecordEmitter<As400Partition> {
+        private final RowAttribution attribution;
+
+        AttributedSnapshotRecordEmitter(As400Partition partition, OffsetContext offset, Object[] row, Clock clock,
+                                        RelationalDatabaseConnectorConfig connectorConfig, RowAttribution attribution) {
+            super(partition, offset, row, clock, connectorConfig);
+            this.attribution = attribution;
+        }
+
+        @Override
+        public void emitChangeRecords(DataCollectionSchema schema, Receiver<As400Partition> receiver) throws InterruptedException {
+            try (RowAttribution.Binding binding = attribution.bind()) {
+                super.emitChangeRecords(schema, receiver);
+            }
+        }
     }
 }

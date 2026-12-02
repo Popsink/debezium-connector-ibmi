@@ -292,6 +292,12 @@ stop a healthy table from being captured.
 Snapshots already skipped both (table discovery asks for `TABLE` only), so this is about the streaming
 side.
 
+**A physical file with no member** (typically an empty source file such as `QCMDSRC` swept in by a
+library-wide include list) is listed by the catalog like any table, but every SQL access to it fails
+with `SQL0204 *FIRST in *N type *MEM not found`. With `none` the snapshot fails on it, and the error
+names the table and `errors.tolerance=all`; with `all` it is dropped from the snapshot at ERROR level
+(files without a row in `QSYS2.SYSPARTITIONSTAT`) and the other tables are snapshotted as usual.
+
 > `errors.tolerance` is the same property name and the same `none`/`all` values as Kafka Connect's own,
 > which governs converter/transform/producer errors; the setting is shared and the intent is the same.
 
@@ -300,8 +306,12 @@ side.
 The journal is read a block at a time with `QjoRetrieveJournalEntries`; a call takes longer the more
 bytes it returns (about 3 MB/s on a good link, under 300 KB/s seen in production).
 
-* `buffer.size` (default 131072): bytes one call may return. A block that comes back full
-  (`MORE_DATA_NEW_OFFSET` in the diagnostics) means the buffer, not the journal, ran out.
+* `buffer.size` (default 131072): the most bytes one call may return. A block that comes back full
+  (`MORE_DATA_NEW_OFFSET` in the diagnostics) means the buffer, not the journal, ran out. Calls start
+  at 131072 bytes; after a call that came back full the next asks for all of `buffer.size`, otherwise
+  for twice what the last one returned, never under 131072 (`next buffer` in the diagnostics). The host
+  spends CPU in proportion to the size asked for, not to what comes back, so a burst is read at
+  `buffer.size` while a source that keeps up asks for little.
 * `max.journal.timeout` (default 60000 ms): how long the streaming thread may go without progress,
   which bounds one call. A buffer that cannot be filled within it never delivers, so raise the two
   together (16 MiB at 300 KB/s needs about 60 s; give it 120 s).
@@ -350,6 +360,22 @@ journal entry's 16-byte length prefix, capped at 4 KiB), so the offending column
 log alone: slice `2 * byteLength` hex characters per column in table-format order. `4040…` is an uninitialised
 field, random bytes are corruption, a valid-looking pattern that is shifted means the table format changed
 after the entry was journaled. The RRN is what the customer needs to locate the row.
+
+### Control characters in text columns
+
+A control, format, private-use, surrogate or unassigned character in a text value is replaced with `?` and the
+value delivered: the row and the column are not lost, but a consumer cannot tell a substituted `?` from a
+genuine one. The first value altered in a column is logged once at **WARN** (`replaced N control character(s)
+with '?' in column …`), naming the table and, for a journal row, the offset, RRN, member, journal code, entry
+type and commit cycle; a snapshot row names only its table. After that the log carries at most one summary a
+minute per task (`… in N more value(s) over the last 60s [LIB.TABLE.COLUMN: …]`), and every altered value
+at **DEBUG** under `io.debezium.connector.db2as400.As400ValueConverters`. The summary goes out with the next
+altered value, so values altered in the last minute before the rewrites stop show only in the counter and at
+DEBUG.
+
+The streaming metrics MBean counts them since the task started: `SanitisedValues` (total, snapshot included)
+and `SanitisedValuesByColumn` (`LIBRARY.TABLE.COLUMN` → count). A recurring rewrite on a fixed set of columns
+usually means their CCSID is wrong (see "CCSID") or that they hold binary data.
 
 ## Memory
 
@@ -449,6 +475,11 @@ CCSIDs are resolved in this order:
 Unusually we have the incorrect CCSID on all our tables and the data is forced into the tables with the wrong encoding
 
 This issue should really be corrected and the data translated but with thousands of tables and many clients all configured incorrectly this is a huge job with significant risk. Instead we have an additional pair of settings from.ccsid which is the ccsid on the table and to.ccsid which will use this ccsid instead - this is for the entire system and all tables.
+
+`from.ccsid=65535` with a `to.ccsid` forces the untagged (`FOR BIT DATA`) `CHAR`/`VARCHAR` columns too:
+they are read in `to.ccsid` as given, never the system CCSID's superset, and a column whose sample does
+not read as text in it stays binary. A text decision an earlier version persisted in the offset is
+re-pointed at `to.ccsid`; a binary one stays binary.
 
 
 ## The list of connectors

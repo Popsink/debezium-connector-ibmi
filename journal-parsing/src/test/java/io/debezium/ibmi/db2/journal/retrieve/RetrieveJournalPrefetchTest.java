@@ -213,6 +213,7 @@ class RetrieveJournalPrefetchTest {
     /** Answers in order, from whichever thread asks. */
     static final class FakeFetcher implements RetrieveJournal.BlockFetcher {
         final List<PositionRange> ranges = new CopyOnWriteArrayList<>();
+        final List<Integer> bufferLengths = new CopyOnWriteArrayList<>();
         private final ConcurrentLinkedDeque<Callable<FirstHeader>> answers = new ConcurrentLinkedDeque<>();
 
         void answer(FirstHeader header) {
@@ -248,7 +249,8 @@ class RetrieveJournalPrefetchTest {
         }
 
         @Override
-        public Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range) throws Exception {
+        public Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range, int bufferLength) throws Exception {
+            bufferLengths.add(bufferLength);
             ranges.add(range);
             final Callable<FirstHeader> answer = answers.pollFirst();
             if (answer == null) {

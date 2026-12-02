@@ -30,6 +30,7 @@ import io.debezium.data.Envelope.Operation;
 import io.debezium.ibmi.db2.journal.data.types.Diagnostics;
 import io.debezium.ibmi.db2.journal.retrieve.JournalEntryType;
 import io.debezium.ibmi.db2.journal.retrieve.JournalProcessedPosition;
+import io.debezium.ibmi.db2.journal.retrieve.RetrievalState;
 import io.debezium.ibmi.db2.journal.retrieve.exception.FatalException;
 import io.debezium.ibmi.db2.journal.retrieve.exception.InvalidJournalRangeException;
 import io.debezium.ibmi.db2.journal.retrieve.exception.LostJournalException;
@@ -131,7 +132,6 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
     @Override
     public void execute(ChangeEventSourceContext context, As400Partition partition, As400OffsetContext offsetContext)
             throws InterruptedException {
-        final Metronome metronome = Metronome.sleeper(pollInterval, clock);
         final RetryWindow retryWindow = new RetryWindow(connectorConfig, clock);
         final WatchDog watchDog = new WatchDog(Thread.currentThread(), connectorConfig.getMaxRetrievalTimeout(),
                 connectorConfig.getBlockingSnapshotPauseTimeout(), context::isPaused,
@@ -152,18 +152,11 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                 }
                 try {
                     try {
-                        switch (dataConnection.getJournalEntries(context, offsetContext,
-                                processJournalEntries(partition, offsetContext), watchDog)) {
-                            case Success:
-                                break;
-                            case MoreDataAvailable:
-                                break;
-                            case NotCalled:
-                                metronome.pause();
-                                break;
-                            default:
-                                metronome.pause();
-                                break;
+                        final RetrievalState state = dataConnection.getJournalEntries(context, offsetContext,
+                                processJournalEntries(partition, offsetContext), watchDog);
+                        // not when a blocking snapshot is waiting for its handshake, which the next pass makes
+                        if (!context.isPaused() && shouldPauseAfter(state)) {
+                            pauseBetweenPolls();
                         }
                         // The read position advances for every entry retrieved from the journal.
                         // Debezium throttles this to heartbeat.interval.ms internally and
@@ -216,6 +209,34 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
         finally {
             watchDog.stop();
         }
+    }
+
+    /**
+     * Wait before the next poll once the read has caught up with the journal head, or found nothing to read.
+     * Only a read that stopped short of the head - a full buffer, or a range cut at {@code max.entries} or at
+     * the end of a receiver - carries on at once, so catching up is not slowed.
+     * <p>
+     * Pausing on {@code NotCalled} alone (the head has not moved) is not enough with a live head
+     * ({@code journal.additional.delay=0}): on a journal shared with busy tables the head has always moved
+     * by the time a read ends, so a source whose own tables are quiet called the IBM i back to back at
+     * round-trip speed, ~20 calls a second, for the entries a poll every {@code poll.interval.ms} delivers
+     * (Popsink/data-plane#6818).
+     */
+    private boolean shouldPauseAfter(RetrievalState state) {
+        return switch (state) {
+            case NotCalled -> true;
+            case Success -> dataConnection.reachedJournalHead();
+            case MoreDataAvailable -> false;
+        };
+    }
+
+    /**
+     * A whole {@code poll.interval.ms} from now, on a {@link Metronome} of its own like {@link #retryAfter}: a
+     * shared one keeps its schedule from the previous pause, so after a stretch of reads without one (a
+     * catch-up) its pauses return at once until it has caught up with the wall clock, and the loop spins.
+     */
+    private void pauseBetweenPolls() throws InterruptedException {
+        Metronome.sleeper(pollInterval, clock).pause();
     }
 
     /**
@@ -340,12 +361,11 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
      * {@link NotRetriableException} once the failure has outlived its budget. A call that came back failed
      * is not a stalled stream, so the watchdog is told the thread is alive and does not cut the backoff short.
      * <p>
-     * The wait is deliberately not taken from the streaming loop's {@link Metronome}. That one advances its
-     * tick by exactly one period per {@code pause()} call rather than by the wall clock, and the healthy
-     * path never calls it - {@code Success} and {@code MoreDataAvailable} both fall straight through - so by
-     * the time a failure burst starts its tick is behind by roughly the whole time spent streaming and every
-     * {@code pause()} returns immediately. Sharing it inverted the intent: the busier the connector, the
-     * less backoff it got.
+     * The wait is deliberately not taken from a long-lived {@link Metronome}. One advances its tick by exactly
+     * one period per {@code pause()} call rather than by the wall clock, and reads that stop short of the
+     * journal head never call it, so by the time a failure burst starts its tick is behind by roughly the
+     * whole time spent streaming and every {@code pause()} returns immediately. Sharing one with the streaming
+     * loop inverted the intent: the busier the connector, the less backoff it got.
      */
     private void retryAfter(RetryWindow retryWindow, WatchDog watchDog, RetryWindow.Kind kind, As400OffsetContext offsetContext,
                             Exception e)
@@ -406,6 +426,8 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                 }
 
                 final TableId tableId = new TableId(database, eheader.getLibrary(), longName);
+                // the converters may alter a value of this row long after this entry, once its commit arrives
+                final RowAttribution row = RowAttribution.ofJournalEntry(tableId, eheader);
 
                 final boolean includeTable = connectorConfig.getTableFilters().dataCollectionFilter()
                         .isIncluded(tableId);
@@ -488,7 +510,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                                 txc.event(tableId);
                             }
                             dispatcher.dispatchDataChangeEvent(partition, tableId, new As400ChangeRecordEmitter(partition,
-                                    offsetContext, Operation.UPDATE, dataBefore, dataNext, clock, connectorConfig));
+                                    offsetContext, Operation.UPDATE, dataBefore, dataNext, clock, connectorConfig, row));
                         }
                         else {
                             log.debug("update in transaction {}, buffering it", txId);
@@ -501,7 +523,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                             List<As400ChangeRecord> bufferList = bufferRecordMap.get(txId);
                             if (bufferList != null) {
                                 bufferList.add(new As400ChangeRecord(partition, tableId,
-                                        new As400ChangeRecordEmitter(partition, snapshot, Operation.UPDATE, dataBefore, dataNext, clock, connectorConfig)));
+                                        new As400ChangeRecordEmitter(partition, snapshot, Operation.UPDATE, dataBefore, dataNext, clock, connectorConfig, row)));
                                 log.debug("Buffer list for transaction {}: {}", txId, bufferList);
                             }
                         }
@@ -524,7 +546,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                                 txc.event(tableId);
                             }
                             dispatcher.dispatchDataChangeEvent(partition, tableId, new As400ChangeRecordEmitter(partition,
-                                    offsetContext, Operation.CREATE, null, dataNext, clock, connectorConfig));
+                                    offsetContext, Operation.CREATE, null, dataNext, clock, connectorConfig, row));
                         }
                         else {
                             log.debug("insert in transaction {}, buffering it", txId);
@@ -537,7 +559,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                             List<As400ChangeRecord> bufferList = bufferRecordMap.get(txId);
                             if (bufferList != null) {
                                 bufferList.add(new As400ChangeRecord(partition, tableId, new As400ChangeRecordEmitter(partition,
-                                        snapshot, Operation.CREATE, null, dataNext, clock, connectorConfig)));
+                                        snapshot, Operation.CREATE, null, dataNext, clock, connectorConfig, row)));
                                 log.debug("Buffer list for transaction {}: {}", txId, bufferRecordMap.get(txId));
                             }
                         }
@@ -561,7 +583,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                                 txc.event(tableId);
                             }
                             dispatcher.dispatchDataChangeEvent(partition, tableId, new As400ChangeRecordEmitter(partition,
-                                    offsetContext, Operation.DELETE, dataBefore, null, clock, connectorConfig));
+                                    offsetContext, Operation.DELETE, dataBefore, null, clock, connectorConfig, row));
                         }
                         else {
                             log.debug("delete in transaction {}, buffering it", txId);
@@ -574,7 +596,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                             List<As400ChangeRecord> bufferList = bufferRecordMap.get(txId);
                             if (bufferList != null) {
                                 bufferList.add(new As400ChangeRecord(partition, tableId,
-                                        new As400ChangeRecordEmitter(partition, snapshot, Operation.DELETE, dataBefore, null, clock, connectorConfig)));
+                                        new As400ChangeRecordEmitter(partition, snapshot, Operation.DELETE, dataBefore, null, clock, connectorConfig, row)));
                                 log.debug("Buffer list for transaction {}: {}", txId, bufferRecordMap.get(txId));
                             }
                         }

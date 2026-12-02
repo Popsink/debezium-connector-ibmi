@@ -114,14 +114,29 @@ class JournalHeadProbeAuthorityTest {
         new RetrieveJournal(config(true, files), mocked);
         verify(mocked).filterHeadProbe(files);
 
-        // no server-side filtering (transaction management): the read itself is unfiltered
+        // no server-side filtering: the read itself is unfiltered
         final JournalInfoRetrieval unfiltered = mock(JournalInfoRetrieval.class);
         new RetrieveJournal(config(false, files), unfiltered);
         verify(unfiltered).filterHeadProbe(List.of());
     }
 
+    /**
+     * Under transaction management the read is filtered but the probe is not: restricted to the captured
+     * files it would stop short of the commit entry closing their last transaction (data-plane#6799).
+     */
+    @Test
+    void aTransactionBufferedReadKeepsItsProbeUnfiltered() {
+        final JournalInfoRetrieval mocked = mock(JournalInfoRetrieval.class);
+        new RetrieveJournal(builder(true, List.of(new FileFilter("LIB", "ORDERS"))).withTransactions(true).build(), mocked);
+        verify(mocked).filterHeadProbe(List.of());
+    }
+
     private static RetrieveConfig config(boolean filtering, List<FileFilter> files) {
+        return builder(filtering, files).build();
+    }
+
+    private static RetrieveConfigBuilder builder(boolean filtering, List<FileFilter> files) {
         return new RetrieveConfigBuilder().withAs400(() -> mock(AS400.class)).withJournalInfo(new JournalInfo("JRN", "LIB", true))
-                .withServerFiltering(filtering).withIncludeFiles(files).withPointerHandleThreshold(1L).build();
+                .withServerFiltering(filtering).withIncludeFiles(files).withPointerHandleThreshold(1L);
     }
 }

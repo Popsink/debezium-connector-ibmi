@@ -8,6 +8,7 @@ package io.debezium.ibmi.db2.journal.retrieve;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -149,8 +150,13 @@ public class ParameterListBuilder {
     }
 
     public ParameterListBuilder filterJournalCodes(JournalCode[] journalCode) {
+        return filterJournalCodes(journalCode, Set.of());
+    }
+
+    /** @param ignoringFileSelection codes whose entries come back whatever the file filter, see {@link RetrievalCriteria#withJrnCde} */
+    public ParameterListBuilder filterJournalCodes(JournalCode[] journalCode, Set<JournalCode> ignoringFileSelection) {
         this.journalCode = journalCode;
-        criteria.withJrnCde(journalCode);
+        criteria.withJrnCde(journalCode, ignoringFileSelection);
         return this;
     }
 
