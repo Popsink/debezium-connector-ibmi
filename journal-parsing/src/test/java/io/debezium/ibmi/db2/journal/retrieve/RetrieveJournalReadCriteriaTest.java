@@ -48,7 +48,7 @@ class RetrieveJournalReadCriteriaTest {
         before.init();
         before.filterJournalEntryType(new JournalEntryType[]{ JournalEntryType.PT, JournalEntryType.PX, JournalEntryType.UP,
                 JournalEntryType.UB, JournalEntryType.DL, JournalEntryType.DR, JournalEntryType.CT, JournalEntryType.CG,
-                JournalEntryType.SC, JournalEntryType.CM });
+                JournalEntryType.SC, JournalEntryType.CM, JournalEntryType.RB });
         before.filterJournalCodes(new JournalCode[]{ JournalCode.D, JournalCode.R, JournalCode.C });
         before.withFileFilters(FILES);
         before.withRange(RANGE);

@@ -66,7 +66,7 @@ public class RetrieveJournal {
             JournalCode.C };
     private static final JournalEntryType[] REQURED_ENTRY_TYPES = new JournalEntryType[]{ JournalEntryType.PT,
             JournalEntryType.PX, JournalEntryType.UP, JournalEntryType.UB, JournalEntryType.DL, JournalEntryType.DR,
-            JournalEntryType.CT, JournalEntryType.CG, JournalEntryType.SC, JournalEntryType.CM };
+            JournalEntryType.CT, JournalEntryType.CG, JournalEntryType.SC, JournalEntryType.CM, JournalEntryType.RB };
     /** commit entries belong to no file: a file filter drops them all unless they ignore it */
     private static final Set<JournalCode> COMMIT_ENTRIES = Set.of(JournalCode.C);
     /** how many polls a refused range is recalculated for before the caller has to decide what it means */

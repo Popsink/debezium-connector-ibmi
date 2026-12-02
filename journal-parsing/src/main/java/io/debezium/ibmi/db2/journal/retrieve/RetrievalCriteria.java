@@ -385,7 +385,8 @@ public class RetrievalCriteria {
 
         // C journal type commit control
         SC("SC", "start commit"),
-        CM("CM", "end commit");
+        CM("CM", "end commit"),
+        RB("RB", "rollback");
 
         private String key;
         private String description;
