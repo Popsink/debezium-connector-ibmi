@@ -23,6 +23,21 @@ public interface As400ChangeEventSourceMetricsMXBean extends StreamingChangeEven
     int getJournalBehindGrowthSamples();
 
     /**
+     * Journal entries written per second between the last two diagnostics samples (issue #87). Keeps its last
+     * measured value through a sample that measures nothing, such as one across an offset reset.
+     */
+    long getJournalProductionRate();
+
+    /** Journal entries the connector advanced through per second between the last two diagnostics samples. */
+    long getJournalReadRate();
+
+    /**
+     * {@link #getJournalReadRate()} minus {@link #getJournalProductionRate()}: positive while the lag
+     * ({@link #getJournalBehind()}) shrinks, negative while it grows.
+     */
+    long getJournalClosingRate();
+
+    /**
      * Text values in which control characters were replaced with {@code '?'} since the task started,
      * snapshot included. The row and the column are delivered; only those characters are altered (#58).
      */
