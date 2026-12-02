@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicReference;
@@ -66,6 +67,8 @@ public class RetrieveJournal {
     private static final JournalEntryType[] REQURED_ENTRY_TYPES = new JournalEntryType[]{ JournalEntryType.PT,
             JournalEntryType.PX, JournalEntryType.UP, JournalEntryType.UB, JournalEntryType.DL, JournalEntryType.DR,
             JournalEntryType.CT, JournalEntryType.CG, JournalEntryType.SC, JournalEntryType.CM, JournalEntryType.RB };
+    /** commit entries belong to no file: a file filter drops them all unless they ignore it */
+    private static final Set<JournalCode> COMMIT_ENTRIES = Set.of(JournalCode.C);
     /** how many polls a refused range is recalculated for before the caller has to decide what it means */
     private static final int MAX_INVALID_RANGES = 5;
     private final FirstHeaderDecoder firstHeaderDecoder;
@@ -83,9 +86,13 @@ public class RetrieveJournal {
     private int offset = -1;
     private JournalProcessedPosition position;
     private MoreData moreData = null;
+    /** the last call read its range to the end and that range ended at the journal head */
+    private boolean reachedHead;
     private long totalTransferred = 0;
     private AtomicReference<Job> ibmiJob = new AtomicReference<>();
     private final BlockFetcher fetcher;
+    /** the size of the next call's receiver variable, see {@link ReceiveBufferSize} */
+    private final ReceiveBufferSize bufferSize;
     /** the call for the next block, null when there is none */
     private volatile Prefetch prefetch;
     /** a background call whose block is no longer wanted but may still be running */
@@ -125,9 +132,12 @@ public class RetrieveJournal {
         entryHeaderDecoder = new EntryHeaderDecoder(config.textFactory(), systemTimeZone);
         builder = new ParameterListBuilder(config.textFactory());
         pointerHandles = new PointerHandles(config.pointerHandleThreshold());
+        bufferSize = new ReceiveBufferSize(config.journalBufferSize());
         journalReceivers = new ReceiverPagination(journalRetrieval, config.maxServerSideEntries(), config.journalInfo());
-        // the head probe asks for no more than the read, or it needs *OBJEXIST on the journal (issue #5680)
-        journalRetrieval.filterHeadProbe(config.filtering() ? config.includeFiles() : List.of());
+        // the head probe asks for no more than the read, or it needs *OBJEXIST on the journal (issue #5680).
+        // Under transaction management it stays unfiltered: a probe restricted to the captured files would
+        // end the range before the commit entry closing their last transaction
+        journalRetrieval.filterHeadProbe(config.filtering() && !config.transactions() ? config.includeFiles() : List.of());
 
         builder.withJournal(config.journalInfo().journalName(), config.journalInfo().journalLibrary());
     }
@@ -146,6 +156,7 @@ public class RetrieveJournal {
      *                   to capture this and log an error as we may have missed data
      */
     public RetrievalState retrieveJournal(JournalProcessedPosition previousPosition) throws Exception {
+        reachedHead = false;
         final Prefetch pending = prefetch;
         prefetch = null;
         if (pending != null) {
@@ -348,6 +359,7 @@ public class RetrieveJournal {
         // only set again when this call comes back with more data left in the range, so anything going wrong
         // here means the next call recalculates the range
         this.moreData = null;
+        this.reachedHead = false;
 
         // will return data for both first entry and last entry
         // but call fails if start == end
@@ -361,37 +373,44 @@ public class RetrieveJournal {
 
         awaitDiscarded();
         final long started = System.nanoTime();
-        final Block block = fetcher.fetch(config.as400().connection(), previousPosition, range);
+        final Block block = fetcher.fetch(config.as400().connection(), previousPosition, range, bufferSize.current());
         lastWaitMs = elapsedMs(started);
         return install(block, previousPosition);
     }
 
     /** One {@code QjoRetrieveJournalEntries} call, replaceable in tests. */
     interface BlockFetcher {
-        Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range) throws Exception;
+        Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range, int bufferLength) throws Exception;
     }
 
     /** What one call brought back; {@code job} is the host server job that ran it. */
     record Block(byte[] outputData, FirstHeader header, JournalProcessedPosition end, PositionRange range, String job) {
     }
 
+    /** The parameters of the call reading {@code range} into a receiver variable of {@code bufferLength} bytes. */
+    ProgramParameter[] readParameters(PositionRange range, int bufferLength) {
+        builder.init();
+        builder.withBufferLenth(bufferLength);
+        builder.filterJournalEntryType(REQURED_ENTRY_TYPES);
+        final boolean fileFiltered = config.filtering() && !config.includeFiles().isEmpty();
+        // a transaction-buffered source needs the boundaries of every transaction touching its files
+        builder.filterJournalCodes(REQUIRED_JOURNAL_CODES, fileFiltered && config.transactions() ? COMMIT_ENTRIES : Set.of());
+        if (fileFiltered) {
+            builder.withFileFilters(config.includeFiles());
+        }
+        builder.withRange(range);
+        return builder.build();
+    }
+
     /** Runs the call. Touches none of the block being read; {@code as400} is resolved by the caller. */
-    Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range) throws Exception {
+    Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range, int bufferLength) throws Exception {
         // TODO end could be optional for filtering or use same mechanism as non
         // filtering?
         final JournalProcessedPosition end = new JournalProcessedPosition(range.end(), Instant.EPOCH, true);
 
         final ServiceProgramCall spc = new ServiceProgramCall(as400);
         spc.getServerJob().setLoggingLevel(0);
-        builder.init();
-        builder.withBufferLenth(config.journalBufferSize());
-        builder.filterJournalEntryType(REQURED_ENTRY_TYPES);
-        builder.filterJournalCodes(REQUIRED_JOURNAL_CODES);
-        if (config.filtering() && !config.includeFiles().isEmpty()) {
-            builder.withFileFilters(config.includeFiles());
-        }
-        builder.withRange(range);
-        final ProgramParameter[] parameters = builder.build();
+        final ProgramParameter[] parameters = readParameters(range, bufferLength);
 
         spc.setProgram(JournalInfoRetrieval.JOURNAL_SERVICE_LIB, parameters);
         spc.setProcedureName("QjoRetrieveJournalEntries");
@@ -432,8 +451,19 @@ public class RetrieveJournal {
         // died with their own job and the budget starts again
         pointerHandles.observeJob(block.job());
         totalTransferred += header.totalBytes();
-        log.debug("retrieve from {} to {} header {}", block.range().start(), block.range().end(), header);
+        final int askedFor = bufferSize.current();
+        // before a prefetch is armed: it is sized by the block it continues
+        bufferSize.after(header);
+        log.debug("retrieve from {} to {} header {}, buffer {} bytes, next {} bytes", block.range().start(), block.range().end(),
+                header, askedFor, bufferSize.current());
         if (header.status() == OffsetStatus.MORE_DATA_NEW_OFFSET && header.offset() == 0) {
+            if (bufferSize.current() > askedFor) {
+                // not even the first entry fitted: stay where we are and ask again with the larger buffer, the
+                // next poll works the range out again from this position
+                log.debug("the entry after {} does not fit in {} bytes, retrying with {}", previousPosition, askedFor,
+                        bufferSize.current());
+                return RetrievalState.MoreDataAvailable;
+            }
             log.error("buffer too small need to skip this entry {}", previousPosition);
             this.position.setPosition(header.nextPosition());
         }
@@ -441,6 +471,7 @@ public class RetrieveJournal {
             this.position.setPosition(block.end());
         }
         final MoreData more = moreDataAfter(header, block.range());
+        reachedHead = more == null && journalReceivers.endsAtHead(block.range());
         if (more == null) {
             return RetrievalState.Success;
         }
@@ -469,7 +500,7 @@ public class RetrieveJournal {
         final AS400 as400 = config.as400().connection();
         final PositionRange range = rangeOpt.get();
         log.debug("prefetching the rest of the range {}", range);
-        prefetch = Prefetch.start(fetcher, as400, from, range);
+        prefetch = Prefetch.start(fetcher, as400, from, range, bufferSize.current());
     }
 
     /** A background call never overlaps with a foreground one. */
@@ -485,6 +516,20 @@ public class RetrieveJournal {
     public boolean prefetchInFlight() {
         final Prefetch pending = prefetch;
         return pending != null && !pending.task().isDone();
+    }
+
+    /**
+     * Whether the last call caught up with the journal head: it returned {@link RetrievalState#Success} for a
+     * range that ended at the head. A {@code Success} that is not at the head finished a range cut short at
+     * {@code max.entries} or at the end of a receiver, and the next range follows straight on.
+     */
+    public boolean reachedHead() {
+        return reachedHead;
+    }
+
+    /** How large a receiver variable the next call asks for. */
+    public int bufferSize() {
+        return bufferSize.current();
     }
 
     /** What the last call took on the wire. */
@@ -504,8 +549,9 @@ public class RetrieveJournal {
     /** The call for the next block, on a thread of its own. */
     record Prefetch(JournalProcessedPosition from, PositionRange range, FutureTask<Block> task) {
 
-        static Prefetch start(BlockFetcher fetcher, AS400 as400, JournalProcessedPosition from, PositionRange range) {
-            final FutureTask<Block> task = new FutureTask<>(() -> fetcher.fetch(as400, from, range));
+        static Prefetch start(BlockFetcher fetcher, AS400 as400, JournalProcessedPosition from, PositionRange range,
+                              int bufferLength) {
+            final FutureTask<Block> task = new FutureTask<>(() -> fetcher.fetch(as400, from, range, bufferLength));
             // a thread per block: nothing to shut down on reconnect or restart
             final Thread thread = new Thread(task, "journal-prefetch");
             thread.setDaemon(true);

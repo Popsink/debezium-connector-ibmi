@@ -65,7 +65,7 @@ class RetrieveJournalInvalidRangeTest {
         final RetrieveConfig config = new RetrieveConfigBuilder().withAs400(() -> mock(AS400.class))
                 .withJournalInfo(new JournalInfo("JRN", "LIB", false)).withPrefetch(false)
                 .build();
-        return new RetrieveJournal(config, journalInfoRetrieval, (as400, from, range) -> {
+        return new RetrieveJournal(config, journalInfoRetrieval, (as400, from, range, bufferLength) -> {
             calls++;
             throw new InvalidJournalRangeException("Call failed position " + from + " failed to find offset or invalid offsets: CPF7054");
         }, clockMs);
@@ -150,7 +150,7 @@ class RetrieveJournalInvalidRangeTest {
         }
 
         @Override
-        public RetrieveJournal.Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range) throws Exception {
+        public RetrieveJournal.Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range, int bufferLength) throws Exception {
             final boolean ok = succeeds.get(Math.min(call++, succeeds.size() - 1));
             if (!ok) {
                 throw new InvalidJournalRangeException("CPF7054 invalid offsets");

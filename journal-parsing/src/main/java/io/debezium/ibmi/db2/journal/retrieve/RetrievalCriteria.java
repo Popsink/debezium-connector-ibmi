@@ -8,6 +8,7 @@ package io.debezium.ibmi.db2.journal.retrieve;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -139,17 +140,25 @@ public class RetrievalCriteria {
     /**
      * Add retrieval criteria 07: journal codes. Input parameter must be one of the
      * below: - *ALL (String). - *CTL (String). - JournalCode[] to hold all the
-     * desired journal codes to retrieve. Currently only '*ALLSLT' is implemented if
-     * JournalCode[] is passed in.
+     * desired journal codes to retrieve, each selected with '*ALLSLT'.
      *
      * @param value
      */
     public void withJrnCde(JournalCode[] value) {
+        withJrnCde(value, Set.of());
+    }
+
+    /**
+     * As {@link #withJrnCde(JournalCode[])}, but the codes of {@code ignoringFileSelection} are selected with
+     * '*IGNFILSLT': their entries come back whatever files key 16 restricts the read to. Not valid for D, F
+     * and R.
+     */
+    public void withJrnCde(JournalCode[] value, Set<JournalCode> ignoringFileSelection) {
         JournalCode[] range = (JournalCode[]) value;
         StringBuilder code = new StringBuilder();
         for (int i = 0; i < range.length; i++) {
             code.append(StringHelpers.padRight(range[i].getKey(), 10));
-            code.append(StringHelpers.padRight("*ALLSLT", 10));
+            code.append(StringHelpers.padRight(ignoringFileSelection.contains(range[i]) ? "*IGNFILSLT" : "*ALLSLT", 10));
         }
         _withJrnCde(range.length, code.toString());
     }
