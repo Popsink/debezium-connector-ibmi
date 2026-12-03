@@ -72,7 +72,7 @@ class As400RpcConnectionReconnectTest {
         final Callable<RetrievalState> retrieve = answers(dropped(),
                 RetrievalState.Success);
 
-        assertThat(As400RpcConnection.retryOnceIfDropped(retrieve, dropped::incrementAndGet, "position")).isEqualTo(RetrievalState.Success);
+        assertThat(As400RpcConnection.retryOnceIfDropped(retrieve, () -> true, dropped::incrementAndGet, "position")).isEqualTo(RetrievalState.Success);
         assertThat(dropped).hasValue(1);
     }
 
@@ -81,7 +81,7 @@ class As400RpcConnectionReconnectTest {
         final AtomicInteger dropped = new AtomicInteger();
         final Callable<RetrievalState> retrieve = answers(new SocketException("Connection reset"), RetrievalState.NotCalled);
 
-        assertThat(As400RpcConnection.retryOnceIfDropped(retrieve, dropped::incrementAndGet, "position")).isEqualTo(RetrievalState.NotCalled);
+        assertThat(As400RpcConnection.retryOnceIfDropped(retrieve, () -> true, dropped::incrementAndGet, "position")).isEqualTo(RetrievalState.NotCalled);
         assertThat(dropped).hasValue(1);
     }
 
@@ -91,7 +91,7 @@ class As400RpcConnectionReconnectTest {
         final Callable<RetrievalState> retrieve = answers(new SocketException("Connection reset"),
                 dropped());
 
-        assertThatThrownBy(() -> As400RpcConnection.retryOnceIfDropped(retrieve, dropped::incrementAndGet, "position"))
+        assertThatThrownBy(() -> As400RpcConnection.retryOnceIfDropped(retrieve, () -> true, dropped::incrementAndGet, "position"))
                 .isInstanceOf(ConnectionDroppedException.class);
         assertThat(dropped).hasValue(1);
     }
@@ -101,8 +101,30 @@ class As400RpcConnectionReconnectTest {
         final AtomicInteger dropped = new AtomicInteger();
         final Callable<RetrievalState> retrieve = answers(new IOException("Failed to reconnect"), RetrievalState.Success);
 
-        assertThatThrownBy(() -> As400RpcConnection.retryOnceIfDropped(retrieve, dropped::incrementAndGet, "position"))
+        assertThatThrownBy(() -> As400RpcConnection.retryOnceIfDropped(retrieve, () -> true, dropped::incrementAndGet, "position"))
                 .hasMessage("Failed to reconnect");
+        assertThat(dropped).hasValue(0);
+    }
+
+    @Test
+    void theRetryKeepsTheDropThatStartedIt() {
+        final SocketException reset = new SocketException("Connection reset");
+        final Callable<RetrievalState> retrieve = answers(reset, new IOException("Failed to reconnect"));
+
+        assertThatThrownBy(() -> As400RpcConnection.retryOnceIfDropped(retrieve, () -> true, () -> {
+        }, "position"))
+                .hasMessage("Failed to reconnect")
+                .satisfies(e -> assertThat(e.getSuppressed()).containsExactly(reset));
+    }
+
+    /** close() ends the host job of the read in flight when the task stops: reading again would fight it */
+    @Test
+    void aDropWhileStoppingIsNotRetried() {
+        final AtomicInteger dropped = new AtomicInteger();
+        final Callable<RetrievalState> retrieve = answers(new SocketException("Connection reset"), RetrievalState.Success);
+
+        assertThatThrownBy(() -> As400RpcConnection.retryOnceIfDropped(retrieve, () -> false, dropped::incrementAndGet, "position"))
+                .hasMessage("Connection reset");
         assertThat(dropped).hasValue(0);
     }
 
