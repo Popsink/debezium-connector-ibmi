@@ -87,10 +87,12 @@ public class JournalInfoRetrieval {
     private final AS400Bin4 as400Bin4 = new AS400Bin4();
     private static final int KEY_HEADER_LENGTH = 20;
     private final DetailedJournalReceiverCache cache = new DetailedJournalReceiverCache();
-    /** the caching flag as last read from the server: at startup, then with every poll's attached receiver */
+    /** the caching flag as last read from the server: at startup, then with the attached receiver when the head moved */
     private final Map<String, Boolean> isJournalCaching = new ConcurrentHashMap<>();
     private Map<JournalInfo, DelayedDetailedJournalReceiver> delayedCache = new HashMap<>();
     private final Map<JournalInfo, VerifiedHead> verifiedHeads = new HashMap<>();
+    /** the receiver {@link #getCurrentDetailedJournalReceiver} last found attached, and its end then */
+    private final Map<JournalInfo, DetailedJournalReceiver> attached = new HashMap<>();
     /**
      * caching journals whose last resolved head is a proven head the probe's buffer stopped short of: more is
      * readable past it, so a read that reaches it has not caught up
@@ -159,8 +161,9 @@ public class JournalInfoRetrieval {
     }
 
     /**
-     * The regime to read the journal head with for the range being resolved: the caching flag read with this
-     * poll's attached receiver, so that a journal switched to {@code JRNCACHE(*YES)} while the connector runs
+     * The regime to read the journal head with for the range being resolved: the caching flag last read with the
+     * attached receiver, at the latest by this poll if the head moved (see
+     * {@link #getCurrentDetailedJournalReceiver}), so that a journal switched to {@code JRNCACHE(*YES)} while the connector runs
      * is no longer read on the timer, which loses the cached tail of every range (issue #103). A switch either
      * way is logged, and what the other regime knew about the head is dropped: the timer starts again from
      * now, the proven head from nothing, and nothing is read until the new regime has a head.
@@ -580,10 +583,41 @@ public class JournalInfoRetrieval {
 
     }
 
+    /**
+     * The attached receiver and its end, as of now. The receiver attached at the previous poll is read again
+     * first ({@code RRCV0100}): while it is still attached and its end has not moved, that one call is the
+     * whole answer. The journal is asked which receiver is attached ({@code RJRN0200}) on the first poll, when
+     * that receiver is no longer attached, and when the head moved: that reply also carries the caching flag,
+     * which {@code CHGJRN JRNCACHE} switches on the same receiver, writing an entry to it as it does (issue
+     * #103). Popsink/data-plane#6875.
+     */
     public DetailedJournalReceiver getCurrentDetailedJournalReceiver(AS400 as400, JournalInfo journalLib)
             throws Exception {
-        final JournalReceiver ji = getReceiver(as400, journalLib);
-        return getOffset(as400, ji);
+        final DetailedJournalReceiver previous = attached.get(journalLib);
+        DetailedJournalReceiver reread = null;
+        if (previous != null) {
+            try {
+                reread = getOffset(as400, previous.info().receiver());
+            }
+            catch (JournalReceiverNotFoundException e) {
+                log.debug("receiver {} attached at the previous poll is gone ({})", previous.info().receiver(), e.getMessageId());
+            }
+            if (isStillAttached(reread) && reread.end().equals(previous.end())) {
+                return reread;
+            }
+        }
+        final JournalReceiver current = getReceiver(as400, journalLib);
+        final DetailedJournalReceiver dr = isStillAttached(reread) && reread.info().receiver().equals(current)
+                ? reread
+                : getOffset(as400, current);
+        attached.put(journalLib, dr);
+        return dr;
+    }
+
+    /** Attached and naming no next receiver: an attached receiver's reply names a blank one. */
+    private static boolean isStillAttached(DetailedJournalReceiver receiver) {
+        return receiver != null && receiver.isAttached()
+                && receiver.nextReceiver().map(JournalReceiver::name).filter(name -> !name.isBlank()).isEmpty();
     }
 
     /**
@@ -787,7 +821,7 @@ public class JournalInfoRetrieval {
             // receivers are attached.
             final String journalReceiver = decodeString(b, 200, 10);
             final String journalLibrary = decodeString(b, 210, 10);
-            // journal cache, same field isJournalCaching reads: free to refresh with every poll's receiver
+            // journal cache, same field isJournalCaching reads: free to refresh whenever the receiver is read
             observeCaching(journalLib, "1".equals(decodeString(b, 195, 1)));
             return new JournalReceiver(journalReceiver, journalLibrary);
         });
