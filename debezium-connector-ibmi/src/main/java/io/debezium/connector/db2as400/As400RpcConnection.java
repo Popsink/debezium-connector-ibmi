@@ -7,6 +7,7 @@ package io.debezium.connector.db2as400;
 
 import java.io.IOException;
 import java.math.BigInteger;
+import java.net.SocketException;
 import java.sql.SQLNonTransientConnectionException;
 import java.time.Instant;
 import java.util.HashMap;
@@ -14,11 +15,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.function.BooleanSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.ibm.as400.access.AS400;
+import com.ibm.as400.access.ConnectionDroppedException;
 import com.ibm.as400.access.SecureAS400;
 import com.ibm.as400.access.SocketProperties;
 
@@ -177,6 +180,7 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
 
     @Override
     public void close() {
+        closeRequested = true;
         if (as400 != null) {
             log.info("Disconnecting");
             if (retrieveJournal != null) {
@@ -323,9 +327,34 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
         return checkLogPosition(offsetContext) != PositionAvailability.PRUNED;
     }
 
+    /**
+     * Whether the connection has to be replaced before it is handed out. The check is local: jt400 marks the
+     * service disconnected as soon as its socket closes, a host server job ended for instance, or a call on it
+     * fails. Only a connection left unused for {@link #IDLE_BEFORE_PING_MS} is pinged, a full round trip, since
+     * a link idle that long may have been cut without the socket noticing. Pinging before every call doubled the
+     * round trips of a poll (Popsink/data-plane#6875).
+     */
+    static boolean needsNewConnection(AS400 as400, long idleMs) {
+        return as400 == null || !as400.isConnected(AS400.COMMAND)
+                || (idleMs >= IDLE_BEFORE_PING_MS && !as400.isConnectionAlive(AS400.COMMAND));
+    }
+
+    /** Idle time after which {@link #connection()} pings the connection before handing it out. */
+    static final long IDLE_BEFORE_PING_MS = 60_000;
+    /**
+     * {@link System#nanoTime()} when the connection was last handed out or a journal read on it finished: a
+     * monotonic clock, so that a wall clock stepped back cannot hold the ping off
+     */
+    private volatile long lastUsedNanos = System.nanoTime();
+    /** set by {@link #close()}, cleared when {@link #connection()} builds a new connection: a drop it caused is not retried */
+    private volatile boolean closeRequested;
+
     @Override
     public AS400 connection() throws IOException {
-        if (as400 == null || !as400.isConnectionAlive(AS400.COMMAND)) {
+        final long now = System.nanoTime();
+        final long idleMs = (now - lastUsedNanos) / 1_000_000;
+        lastUsedNanos = now;
+        if (needsNewConnection(as400, idleMs)) {
             log.info("create new as400 connection");
             try {
                 // need to both create a new object and connect
@@ -340,6 +369,7 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
                 socketProperties.setSoTimeout(config.getSocketTimeout());
                 as400.setSocketProperties(socketProperties);
                 as400.connectService(AS400.COMMAND);
+                closeRequested = false;
             }
             catch (final Exception e) {
                 // thrown to the caller, which reports it: logging every attempt here drowned the reports
@@ -376,7 +406,7 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
         final JournalProcessedPosition position = offsetCtx.getPosition();
         try {
 
-            RetrievalState state = retrieveJournal.retrieveJournal(position);
+            RetrievalState state = retrieveWithOneRetry(context, position, watchDog);
 
             logOffsets(position, state);
 
@@ -419,6 +449,56 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
             // resolved against, so it is the first thing needed to work out why (issue #79)
             log.warn("the server refused the journal range for position {}, receivers {}", position, receiversForLogging());
             throw e;
+        }
+    }
+
+    /**
+     * A socket that dies after {@link #connection()} handed it out fails the call that uses it, where the ping
+     * before every call used to replace it first (Popsink/data-plane#6875). Nothing has been read from the
+     * position yet, so it is read again once on a new connection; a second failure goes to the streaming
+     * loop, which retries with a backoff.
+     *
+     * <p>Not when the drop is the task stopping: {@link #close()} ends the host job of the read in flight, and
+     * reading again would fight the cancellation and open a connection nobody closes.</p>
+     */
+    private RetrievalState retrieveWithOneRetry(ChangeEventSourceContext context, JournalProcessedPosition position,
+                                                WatchDog watchDog)
+            throws Exception {
+        try {
+            return retryOnceIfDropped(() -> retrieveJournal.retrieveJournal(position),
+                    () -> context.isRunning() && !closeRequested,
+                    () -> {
+                        dropConnection();
+                        // the read starts over, so does its time budget
+                        watchDog.alive();
+                    }, position);
+        }
+        finally {
+            // a long read is use, not idleness: the next connection() need not ping for it
+            lastUsedNanos = System.nanoTime();
+        }
+    }
+
+    static RetrievalState retryOnceIfDropped(Callable<RetrievalState> retrieve, BooleanSupplier mayRetry, Runnable reconnect,
+                                             Object position)
+            throws Exception {
+        try {
+            return retrieve.call();
+        }
+        catch (ConnectionDroppedException | SocketException e) {
+            if (!mayRetry.getAsBoolean()) {
+                throw e;
+            }
+            log.info("the connection to the IBM i dropped ({}), reconnecting and reading position {} again", e.toString(), position);
+            reconnect.run();
+            try {
+                return retrieve.call();
+            }
+            catch (Exception second) {
+                // the drop that started it is the root cause the streaming loop should report
+                second.addSuppressed(e);
+                throw second;
+            }
         }
     }
 
