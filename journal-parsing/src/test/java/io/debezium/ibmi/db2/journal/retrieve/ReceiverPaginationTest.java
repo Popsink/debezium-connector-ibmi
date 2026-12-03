@@ -157,27 +157,6 @@ class ReceiverPaginationTest {
     }
 
     @Test
-    void testUpdateEndPosition() {
-        final DetailedJournalReceiver j1 = new DetailedJournalReceiver(
-                new JournalReceiverInfo(new JournalReceiver("j1", "jlib"), new Date(1),
-                        JournalStatus.OnlineSavedDetached, Optional.of(1)),
-                BigInteger.valueOf(1), BigInteger.valueOf(10), Optional.of(new JournalReceiver("j2", "jlib")), 1, 1);
-        final DetailedJournalReceiver j2 = new DetailedJournalReceiver(
-                new JournalReceiverInfo(new JournalReceiver("j2", "jlib"), new Date(2),
-                        JournalStatus.OnlineSavedDetached, Optional.of(1)),
-                BigInteger.valueOf(11), BigInteger.valueOf(20), Optional.empty(), 1, 1);
-        final List<DetailedJournalReceiver> list = Arrays.asList(j1, j2);
-
-        final DetailedJournalReceiver endPosition = new DetailedJournalReceiver(
-                new JournalReceiverInfo(j2.info().receiver(), new Date(2), JournalStatus.OnlineSavedDetached,
-                        Optional.of(1)),
-                BigInteger.valueOf(11), BigInteger.valueOf(200), Optional.empty(), 1, 1);
-        ReceiverPagination.updateEndPosition(list, endPosition);
-
-        assertEquals(endPosition, list.get(1));
-    }
-
-    @Test
     void testFindMissingCurrentReceiver() throws Exception {
         final ReceiverPagination jreceivers = new ReceiverPagination(journalInfoRetrieval, 100, journalInfo);
         final DetailedJournalReceiver j1 = new DetailedJournalReceiver(
@@ -295,6 +274,75 @@ class ReceiverPaginationTest {
 
         assertThrows(LostJournalException.class, () -> jreceivers.findRange(as400, inDeletedReceiver));
         verify(journalInfoRetrieval, times(2)).getReceivers(any(), any());
+    }
+
+    /**
+     * The head moves on to a new receiver: the list read then gives that receiver's live end, past the proven
+     * head on a caching journal. The range is cut at the head (issue #103, Popsink/data-plane#6400).
+     */
+    @Test
+    void aRangeOnTheHeadsReceiverIsCutAtTheHead() throws Exception {
+        final ReceiverPagination jreceivers = new ReceiverPagination(journalInfoRetrieval, 100, journalInfo);
+        when(journalInfoRetrieval.getReceivers(any(), any())).thenReturn(Arrays.asList(dr1, dr2, dr3));
+        when(journalInfoRetrieval.getDelayedDetailedJournalReceiver(any(), any())).thenReturn(Optional.of(dr2))
+                .thenReturn(Optional.of(dr3.withEnd(BigInteger.valueOf(25))));
+
+        final JournalProcessedPosition position = new JournalProcessedPosition(dr2.end(), dr2.info().receiver(),
+                Instant.ofEpochSecond(0), true);
+        assertTrue(jreceivers.findRange(as400, position).get().startEqualsEnd());
+
+        final PositionRange range = jreceivers.findRange(as400, position).get();
+        assertEquals(new JournalPosition(dr3.start(), dr3.info().receiver()), range.start().asJournalPosition());
+        assertEquals(new JournalPosition(BigInteger.valueOf(25), dr3.info().receiver()), range.end());
+        assertTrue(jreceivers.endsAtHead(range));
+    }
+
+    /**
+     * The head is the end of a detached receiver while the list already holds the attached one: a position at
+     * that end has nothing to read, and is not moved on to the next receiver.
+     */
+    @Test
+    void aPositionAtTheHeadIsNotMovedOnToTheNextReceiver() throws Exception {
+        final ReceiverPagination jreceivers = new ReceiverPagination(journalInfoRetrieval, 100, journalInfo);
+        when(journalInfoRetrieval.getReceivers(any(), any())).thenReturn(Arrays.asList(dr1, dr2, dr3));
+        when(journalInfoRetrieval.getDelayedDetailedJournalReceiver(any(), any())).thenReturn(Optional.of(dr1))
+                .thenReturn(Optional.of(dr2));
+        jreceivers.findRange(as400, new JournalProcessedPosition(dr1.start(), dr1.info().receiver(), Instant.ofEpochSecond(0), true));
+
+        final JournalProcessedPosition atHead = new JournalProcessedPosition(dr2.end(), dr2.info().receiver(),
+                Instant.ofEpochSecond(0), true);
+        assertTrue(jreceivers.findRange(as400, atHead).get().startEqualsEnd());
+        assertEquals(new JournalProcessedPosition(dr2.end(), dr2.info().receiver(), Instant.ofEpochSecond(0), true), atHead);
+    }
+
+    @Test
+    void aRangeBeforeTheHeadsReceiverIsNotCut() throws Exception {
+        final ReceiverPagination jreceivers = new ReceiverPagination(journalInfoRetrieval, 100, journalInfo);
+        when(journalInfoRetrieval.getReceivers(any(), any())).thenReturn(Arrays.asList(dr1, dr2, dr3));
+        when(journalInfoRetrieval.getDelayedDetailedJournalReceiver(any(), any())).thenReturn(Optional.of(dr3.withEnd(BigInteger.valueOf(25))));
+
+        final JournalProcessedPosition inFirst = new JournalProcessedPosition(dr1.end(), dr1.info().receiver(),
+                Instant.ofEpochSecond(0), true);
+        final PositionRange range = jreceivers.findRange(as400, inFirst).get();
+        assertEquals(new JournalPosition(dr2.end(), dr2.info().receiver()), range.end());
+        assertFalse(jreceivers.endsAtHead(range));
+        // moved on to the next receiver, as before
+        assertEquals(new JournalPosition(dr2.start(), dr2.info().receiver()), inFirst.asJournalPosition());
+    }
+
+    /**
+     * The proven head's receiver has been deleted (DLTRCV(*YES)) when the list is read, and the position is on the
+     * attached receiver, after it (a restart): nothing is read until the head reaches that receiver.
+     */
+    @Test
+    void aHeadOnADeletedReceiverStillCutsTheRangesAfterIt() throws Exception {
+        final ReceiverPagination jreceivers = new ReceiverPagination(journalInfoRetrieval, 100, journalInfo);
+        when(journalInfoRetrieval.getReceivers(any(), any())).thenReturn(List.of(dr3));
+        when(journalInfoRetrieval.getDelayedDetailedJournalReceiver(any(), any())).thenReturn(Optional.of(dr2));
+
+        final JournalProcessedPosition onAttached = new JournalProcessedPosition(BigInteger.valueOf(25), dr3.info().receiver(),
+                Instant.ofEpochSecond(0), true);
+        assertTrue(jreceivers.findRange(as400, onAttached).isEmpty());
     }
 
 }

@@ -20,6 +20,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -277,7 +278,18 @@ public class JournalInfoRetrieval {
     static final class VerifiedHead {
         DetailedJournalReceiver proven;
         DetailedJournalReceiver anchor;
+        /** when {@link #proven} last moved, or was last at live */
+        long provenSinceMs;
+        /** whether the current stall of the proven head has been reported */
+        boolean stallReported;
+
+        VerifiedHead(long nowMs) {
+            provenSinceMs = nowMs;
+        }
     }
+
+    /** stands in for the wall clock in tests */
+    LongSupplier clockMs = System::currentTimeMillis;
 
     /**
      * Receiver variable of the stretch retrieve in {@link #newestRetrievable}, in bytes. It returns the
@@ -304,15 +316,22 @@ public class JournalInfoRetrieval {
      * since the previous poll the proven head is kept, and the range simply does not grow until the cache
      * is flushed. One call per poll, none when the head has not moved past what is already proven.</p>
      *
+     * <p>See also {@link #proveDetached} and {@link #reportStall}.</p>
+     *
      * @return the head to resolve the range against, empty until a first head has been proven
      */
     Optional<DetailedJournalReceiver> verifiedHead(AS400 as400, JournalInfo journal, DetailedJournalReceiver live)
             throws Exception {
-        final VerifiedHead state = verifiedHeads.computeIfAbsent(journal, j -> new VerifiedHead());
+        final VerifiedHead state = verifiedHeads.computeIfAbsent(journal, j -> new VerifiedHead(clockMs.getAsLong()));
         if (isProvenUpTo(state.proven, live)) {
+            // at live: nothing is held back, so no stall either
+            state.provenSinceMs = clockMs.getAsLong();
             return Optional.of(state.proven);
         }
         if (state.anchor == null || !state.anchor.isSameReceiver(live)) {
+            // first poll or a new receiver attached: set only once the detached ones are proven, so that a failure
+            // to read the receiver list is tried again with the next poll
+            proveDetached(as400, journal, state, live);
             state.anchor = live;
         }
         final BigInteger from = (state.proven != null && state.proven.isSameReceiver(live))
@@ -324,18 +343,77 @@ public class JournalInfoRetrieval {
                 log.debug("journal head {} is still in the cache, reading up to {}, the newest entry flushed", live.end(),
                         newest.get());
             }
-            state.proven = live.withEnd(newest.get());
+            advanceProven(journal, state, live.withEnd(newest.get()));
             if (lastStretchCutShort) {
                 headsCutShort.add(journal);
             }
             return Optional.of(state.proven);
         }
+        reportStall(journal, state, live);
         if (state.proven == null) {
             log.debug("journal head {} is still in the cache and nothing below it has been proven readable yet", live.end());
             return Optional.empty();
         }
         log.debug("journal head {} is still in the cache, reading up to the proven head {}", live.end(), state.proven.end());
         return Optional.of(state.proven);
+    }
+
+    /**
+     * Proves every receiver detached before {@code live}'s: the proven head moves to the end of the newest of them
+     * that holds entries, unless it is already there. Changing the receiver writes the journal cache out, so all
+     * of a detached receiver is readable (shown on PUB400, Popsink/data-plane#6400), whether or not a captured
+     * file has an entry in it. The filtered probe cannot show it: while the captured files are quiet it finds
+     * nothing, and the position would stay pinned on a detached receiver, exposed to the receiver cleanup,
+     * until one of them is written again.
+     */
+    private void proveDetached(AS400 as400, JournalInfo journal, VerifiedHead state, DetailedJournalReceiver live)
+            throws Exception {
+        final List<DetailedJournalReceiver> receivers = getReceivers(as400, journal);
+        for (int i = DetailedJournalReceiver.indexOf(receivers, live.info().receiver()) - 1; i >= 0; i--) {
+            final DetailedJournalReceiver detached = receivers.get(i);
+            if (detached.hasEntries()) {
+                if (!isProvenUpTo(state.proven, detached)) {
+                    advanceProven(journal, state, detached);
+                }
+                return;
+            }
+        }
+    }
+
+    private void advanceProven(JournalInfo journal, VerifiedHead state, DetailedJournalReceiver head) {
+        state.proven = head;
+        state.provenSinceMs = clockMs.getAsLong();
+        if (state.stallReported) {
+            state.stallReported = false;
+            log.info("journal {}/{}: the proven head moves again, now {}", journal.journalLibrary(), journal.journalName(),
+                    JournalPosition.endPosition(head));
+        }
+    }
+
+    /**
+     * Reports, once, a proven head that has not moved for longer than the cache wait time while the live head
+     * moved past it. By then whatever was deposited before has been written out, so it is not the cache holding
+     * entries back: none of the captured files has an entry past the proven head, and the position stays there
+     * until one does or the receiver changes (Popsink/data-plane#6400).
+     */
+    private void reportStall(JournalInfo journal, VerifiedHead state, DetailedJournalReceiver live) {
+        final long stalledMs = clockMs.getAsLong() - state.provenSinceMs;
+        if (state.stallReported || stalledMs < journalCacheDelay) {
+            return;
+        }
+        state.stallReported = true;
+        log.info("journal {}/{}: the proven head {} has not moved for {}ms while the live head moved on to {}: no captured "
+                + "file has an entry past it (Popsink/data-plane#6400)", journal.journalLibrary(), journal.journalName(),
+                state.proven == null ? "(none yet)" : JournalPosition.endPosition(state.proven), stalledMs,
+                JournalPosition.endPosition(live));
+    }
+
+    /**
+     * The head proven readable on a journal read up to its proven head (a caching one whose probe the server
+     * accepts); empty on the timer, or before a first head has been proven.
+     */
+    public Optional<JournalPosition> provenHead(JournalInfo journal) {
+        return Optional.ofNullable(verifiedHeads.get(journal)).map(s -> s.proven).map(JournalPosition::endPosition);
     }
 
     /**

@@ -89,6 +89,21 @@ public record DetailedJournalReceiver(JournalReceiverInfo info, BigInteger start
         return last;
     }
 
+    /** Whether the receiver holds any entry: an empty one reports an end below its start. */
+    public boolean hasEntries() {
+        return start != null && end != null && end.compareTo(start) >= 0;
+    }
+
+    /** Where {@code receiver} is in {@code list}, -1 if it is not there. */
+    public static int indexOf(List<DetailedJournalReceiver> list, JournalReceiver receiver) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).info().receiver().equals(receiver)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     public boolean isJoined() {
         return isJoined(this.info.status());
     }

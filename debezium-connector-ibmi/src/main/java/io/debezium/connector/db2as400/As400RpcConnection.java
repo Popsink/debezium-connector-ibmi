@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -493,7 +494,13 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
             final long smallCallStarted = System.nanoTime();
             final JournalPosition currentReceiver = getCurrentPosition();
             final long smallCallMs = (System.nanoTime() - smallCallStarted) / 1_000_000;
-            final BigInteger behind = currentReceiver.getOffset().subtract(position.getOffset());
+            // on a caching journal, what can be read is up to the proven head, not live (Popsink/data-plane#6400),
+            // unless the probe's buffer cut it short: then more is readable and the lag to live is the backlog
+            final Optional<JournalPosition> provenHead = journalInfoRetrieval.provenHead(journalInfo);
+            final JournalPosition readableHead = journalInfoRetrieval.headCutShort(journalInfo) ? currentReceiver
+                    : provenHead.orElse(currentReceiver);
+            final BigInteger behind = behind(position, readableHead,
+                    () -> journalInfoRetrieval.getReceivers(connection(), journalInfo));
             streamingMetrics.setJournalOffset(currentReceiver.getOffset());
             streamingMetrics.setJournalBehind(behind);
             streamingMetrics.setLastProcessedMs(position.getTimeOfLastProcessed().toEpochMilli());
@@ -504,9 +511,10 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
                     position.isOffsetSet() ? position.getOffset() : null, behind, bufferFull);
             final FirstHeader header = retrieveJournal.getFirstHeader();
             log.info("Current position diagnostics last call {}, header {}, behind {}, parked on receiver {} at offset {}, "
-                    + "current receiver {}, next buffer {} bytes, last block rpc {}ms waited {}ms consumed {}ms, small call {}ms, {}, "
-                    + "lag growth samples {}, {}", state, header, behind, position.getReceiver(), position.getOffset(),
-                    currentReceiver, retrieveJournal.bufferSize(), retrieveJournal.lastRpcMs(), retrieveJournal.lastWaitMs(), lastConsumedMs,
+                    + "current receiver {}, proven head {}, next buffer {} bytes, last block rpc {}ms waited {}ms consumed {}ms, "
+                    + "small call {}ms, {}, lag growth samples {}, {}", state, header, behind, position.getReceiver(),
+                    position.getOffset(), currentReceiver, provenHead.map(Object::toString).orElse("n/a"), retrieveJournal.bufferSize(), retrieveJournal.lastRpcMs(),
+                    retrieveJournal.lastWaitMs(), lastConsumedMs,
                     smallCallMs, describeLink(header == null ? 0 : header.totalBytes(), retrieveJournal.lastRpcMs(), smallCallMs),
                     growthSamples, rates);
             if (growthSamples >= CatchUpTrend.WARN_AFTER) {
@@ -515,6 +523,25 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
                         + "of the retained receivers (issue #30). Check the link rate above, raise buffer.size with "
                         + "max.journal.timeout, or retain receivers for longer.", growthSamples, behind, config.getJournalBufferSize());
             }
+        }
+    }
+
+    /**
+     * Entries between the position and the head it can be read up to: the proven head on a caching journal, live
+     * otherwise. Across receivers they are counted along the chain, read only then, as sequence numbers do not
+     * compare from one receiver to the next; zero when that cannot be told (Popsink/data-plane#6400).
+     */
+    static BigInteger behind(JournalProcessedPosition position, JournalPosition head,
+                             Callable<List<DetailedJournalReceiver>> chain) {
+        if (!position.isOffsetSet() || head.receiver().equals(position.getReceiver())) {
+            return head.getOffset().subtract(position.getOffset()).max(BigInteger.ZERO);
+        }
+        try {
+            return ReceiverChain.entriesBetween(chain.call(), position.asJournalPosition(), head).orElse(BigInteger.ZERO);
+        }
+        catch (final Exception e) {
+            log.debug("could not read the receiver chain to count the entries behind", e);
+            return BigInteger.ZERO;
         }
     }
 

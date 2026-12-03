@@ -16,6 +16,7 @@ import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
+import io.debezium.ibmi.db2.journal.retrieve.JournalPosition;
 import io.debezium.ibmi.db2.journal.retrieve.JournalReceiver;
 import io.debezium.ibmi.db2.journal.retrieve.rnrn0200.DetailedJournalReceiver;
 import io.debezium.ibmi.db2.journal.retrieve.rnrn0200.JournalReceiverInfo;
@@ -102,5 +103,34 @@ class ReceiverChainTest {
         assertThat(ReceiverChain.formatDuration(Duration.ofSeconds(45))).isEqualTo("45s");
         assertThat(ReceiverChain.formatDuration(Duration.ofSeconds(438))).isEqualTo("7.3min");
         assertThat(ReceiverChain.formatDuration(Duration.ofMinutes(3882))).isEqualTo("64.7h");
+    }
+
+    private static JournalPosition at(String receiver, long offset) {
+        return new JournalPosition(BigInteger.valueOf(offset), new JournalReceiver(receiver, "RCVLIB"));
+    }
+
+    /** Sequence numbers only compare within a receiver: across receivers the entries are counted along the chain. */
+    @Test
+    void entriesBetweenCountsAlongTheChain() {
+        // 100 left on RCV001, 2000 on RCV002, 50 on RCV003
+        assertThat(ReceiverChain.entriesBetween(chain(), at("RCV001", 1_000), at("RCV003", 3_150))).contains(BigInteger.valueOf(2_150));
+    }
+
+    /** Popsink/data-plane#6400: sequence numbers starting again on a newer receiver drove the difference negative. */
+    @Test
+    void entriesBetweenIsNeverNegative() {
+        final List<DetailedJournalReceiver> reset = List.of(
+                receiver("RCV001", NOW.minus(Duration.ofMinutes(60)), 1, 340_441_282, JournalStatus.OnlineSavedDetached),
+                receiver("RCV002", NOW.minus(Duration.ofMinutes(30)), 1, 36_191_404, JournalStatus.Attached));
+        assertThat(ReceiverChain.entriesBetween(reset, at("RCV001", 340_441_282), at("RCV002", 36_191_404)))
+                .contains(BigInteger.valueOf(36_191_404));
+        // a position past the head it is measured against: nothing to read
+        assertThat(ReceiverChain.entriesBetween(reset, at("RCV002", 50), at("RCV001", 340_441_282))).contains(BigInteger.ZERO);
+        assertThat(ReceiverChain.entriesBetween(reset, at("RCV002", 50), at("RCV002", 40))).contains(BigInteger.ZERO);
+    }
+
+    @Test
+    void entriesBetweenIsUnknownOffTheChain() {
+        assertThat(ReceiverChain.entriesBetween(chain(), at("RCV000", 5), at("RCV003", 3_150))).isEmpty();
     }
 }

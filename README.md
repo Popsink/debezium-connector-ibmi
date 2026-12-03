@@ -346,6 +346,17 @@ Journal LIB/QSQJRN: caching=true, head=proven by probe (timer if the probe is re
 system's journal cache wait on a caching journal). A journal that does not cache is read on the timer;
 fast-rolling receivers on a caching journal are what exposed connectors to the reset of issue #79.
 
+On a caching journal the head is proven readable by a probe filtered on the captured tables, so it only
+moves when one of them has an entry written out of the cache, or when the receiver changes: that writes the
+cache out, so every receiver detached before the attached one is readable up to its end. While the captured
+tables are quiet the position waits at the proven head, at worst at the end of the receiver before the
+attached one. Captured rows written before the first poll that sees the attached receiver (after a restart,
+or right after a receiver change) wait for the next captured entry or receiver change. A proven head that
+has not moved for longer than the cache wait while the journal moved on is logged once at `INFO`
+(Popsink/data-plane#6400). The diagnostics line shows it as `proven head` next to the live `current
+receiver`, and `behind` counts the entries up to it, receiver by receiver, or up to live while the probe's
+buffer cuts the proven head short.
+
 When the lag (`behind`, `JournalBehind`) has grown for three consecutive samples with a full buffer
 every call, the connector logs `CANNOT CATCH UP` at WARN and exposes the count as
 `JournalBehindGrowthSamples`: it reads as fast as the buffer and link allow and the journal still
