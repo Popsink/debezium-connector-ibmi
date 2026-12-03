@@ -83,6 +83,7 @@ class JournalHeadProbeAuthorityTest {
     @Test
     void aRefusedProbeFallsBackToTheTimerInsteadOfFailingThePoll() throws Exception {
         doReturn(head(100)).when(retrieval).getCurrentDetailedJournalReceiver(as400, caching);
+        doReturn(List.of()).when(retrieval).getReceivers(as400, caching);
         doThrow(new HeadProbeRefusedException("CPF9802 Not authorized to object JRN in LIB.")).when(retrieval)
                 .newestRetrievable(any(), any(), any(), any(), any());
 

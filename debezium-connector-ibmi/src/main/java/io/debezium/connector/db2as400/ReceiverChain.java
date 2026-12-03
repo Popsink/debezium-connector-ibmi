@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 
+import io.debezium.ibmi.db2.journal.retrieve.JournalPosition;
 import io.debezium.ibmi.db2.journal.retrieve.JournalReceiver;
 import io.debezium.ibmi.db2.journal.retrieve.rnrn0200.DetailedJournalReceiver;
 
@@ -68,12 +69,35 @@ public record ReceiverChain(int receivers, JournalReceiver oldest, JournalReceiv
                 nullToZero(last.end()), retained, retention, medianRoll(receivers));
     }
 
+    /**
+     * Entries past {@code position} up to {@code head}, counted receiver by receiver along the chain: sequence
+     * numbers only compare within one receiver, and can start again at 1 on the next (Popsink/data-plane#6400,
+     * where the plain difference went down to -304 M). Zero when the position is at or past the head.
+     *
+     * @param receivers the receiver list as {@code JournalInfoRetrieval.getReceivers} returns it, oldest first
+     * @return empty when the position's or the head's receiver is not in the chain
+     */
+    public static Optional<BigInteger> entriesBetween(List<DetailedJournalReceiver> receivers, JournalPosition position,
+                                                      JournalPosition head) {
+        final int from = DetailedJournalReceiver.indexOf(receivers, position.receiver());
+        final int to = DetailedJournalReceiver.indexOf(receivers, head.receiver());
+        if (from < 0 || to < 0) {
+            return Optional.empty();
+        }
+        if (from >= to) {
+            return Optional.of(from > to ? BigInteger.ZERO : head.getOffset().subtract(position.getOffset()).max(BigInteger.ZERO));
+        }
+        BigInteger entries = nullToZero(receivers.get(from).end()).subtract(position.getOffset()).max(BigInteger.ZERO);
+        for (int i = from + 1; i < to; i++) {
+            entries = entries.add(span(receivers.get(i)));
+        }
+        final BigInteger onHead = head.getOffset().subtract(nullToZero(receivers.get(to).start())).add(BigInteger.ONE);
+        return Optional.of(entries.add(onHead.max(BigInteger.ZERO)));
+    }
+
     /** Entries one receiver holds; an empty receiver reports an end below its start. */
     private static BigInteger span(DetailedJournalReceiver r) {
-        if (r.start() == null || r.end() == null || r.end().compareTo(r.start()) < 0) {
-            return BigInteger.ZERO;
-        }
-        return r.end().subtract(r.start()).add(BigInteger.ONE);
+        return r.hasEntries() ? r.end().subtract(r.start()).add(BigInteger.ONE) : BigInteger.ZERO;
     }
 
     private static Optional<Duration> medianRoll(List<DetailedJournalReceiver> receivers) {

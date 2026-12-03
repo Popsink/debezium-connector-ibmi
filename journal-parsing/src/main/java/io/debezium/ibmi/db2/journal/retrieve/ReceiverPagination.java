@@ -7,6 +7,8 @@ package io.debezium.ibmi.db2.journal.retrieve;
 
 import java.math.BigInteger;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -59,65 +61,61 @@ public class ReceiverPagination {
         final BigInteger start = startPosition.getOffset();
         final boolean fromBeginning = !startPosition.isOffsetSet() || start.equals(BigInteger.ZERO);
 
-        if (cachedEndPosition == null) {
-            cachedEndPosition = endPosition;
-        }
-
-        if (cachedReceivers == null || fromBeginning) {
-            // the cached list is only refreshed when the attached receiver changes, so starting over would
-            // otherwise resume from a receiver that has since been deleted and lose the journal again
+        // read again when the head moves on to another receiver, and when starting over: the cached list would
+        // otherwise resume from a receiver that has since been deleted and lose the journal again
+        if (cachedReceivers == null || fromBeginning || !endPosition.isSameReceiver(cachedEndPosition)) {
             cachedReceivers = journalInfoRetrieval.getReceivers(as400, journalInfo);
         }
+        cachedEndPosition = endPosition;
 
         if (fromBeginning) {
             DetailedJournalReceiver first = cachedReceivers.get(0);
             startPosition = new JournalProcessedPosition(first.start(), first.info().receiver(), Instant.EPOCH, false);
         }
 
-        if (cachedEndPosition.isSameReceiver(endPosition)) {
-            // refresh end position in cached list
-            updateEndPosition(cachedReceivers, endPosition);
-            // we're currently on the same journal just check the relative offset is within range
-            // don't update the cache as we are not going to know the real end offset for this journal receiver until we move on to the next
-            if (startPosition.isSameReceiver(endPosition)) {
-                return paginateInSameReceiver(startPosition, endPosition, maxServerSideEntriesBI);
-            }
-        }
-        else {
-            // last call to current position won't include the correct end offset so we need to refresh the list
-            cachedReceivers = journalInfoRetrieval.getReceivers(as400, journalInfo);
-            cachedEndPosition = endPosition;
-        }
-
-        Optional<PositionRange> endOpt = findPosition(startPosition, maxServerSideEntriesBI, cachedReceivers);
-        if (endOpt.isEmpty()) {
+        List<DetailedJournalReceiver> upToHead = upToHead(cachedReceivers, endPosition);
+        if (!isListed(upToHead, startPosition) && !isListed(cachedReceivers, startPosition)) {
+            // a position on a receiver the cached list never saw looks just like one no longer in the journal
+            // (issue #30): read the list again before concluding
             log.warn("retrying to find end offset");
             cachedReceivers = journalInfoRetrieval.getReceivers(as400, journalInfo);
-            endOpt = findPosition(startPosition, maxServerSideEntriesBI, cachedReceivers);
-            if (endOpt.isEmpty()) {
+            upToHead = upToHead(cachedReceivers, endPosition);
+            if (!isListed(upToHead, startPosition) && !isListed(cachedReceivers, startPosition)) {
                 // our position isn't in the journal's receivers any more, e.g. the receivers were deleted
                 throw new LostJournalException("unable to find receiver " + startPosition + " in " + cachedReceivers);
             }
         }
-
-        log.debug("end {} journals {}", endPosition, cachedReceivers);
-
-        final JournalProcessedPosition startf = new JournalProcessedPosition(startPosition);
-        return endOpt.orElseGet(
-                () -> new PositionRange(fromBeginning, startf,
-                        new JournalPosition(endPosition.end(), endPosition.info().receiver())));
+        if (!isListed(upToHead, startPosition)) {
+            log.debug("position {} is past the head {}, nothing to read yet", startPosition, endPosition);
+            return null;
+        }
+        log.debug("end {} journals {}", endPosition, upToHead);
+        return findPosition(startPosition, maxServerSideEntriesBI, upToHead).orElseThrow();
     }
 
-    static void updateEndPosition(List<DetailedJournalReceiver> list, DetailedJournalReceiver endPosition) {
-        // should be last entry
-        for (int i = list.size() - 1; i >= 0; i--) {
-            final DetailedJournalReceiver d = list.get(i);
-            if (d.isSameReceiver(endPosition)) {
-                list.set(i, endPosition);
-                return;
+    /**
+     * The receivers a range may cover: those attached before the head's, then the head itself. The list gives the
+     * end of the head's receiver, and of any after it, as it was when read: on a caching journal that is live,
+     * past the proven head, and a range read there loses the entries still in the journal cache (issue #103,
+     * Popsink/data-plane#6400). Ordered by attach time, as the list is, so that a head whose receiver has since
+     * been deleted still stops the receivers attached after it.
+     */
+    static List<DetailedJournalReceiver> upToHead(List<DetailedJournalReceiver> receivers, DetailedJournalReceiver head) {
+        final Date headAttached = head.info().attachTime();
+        final List<DetailedJournalReceiver> upToHead = new ArrayList<>();
+        for (final DetailedJournalReceiver r : receivers) {
+            final Date attached = r.info().attachTime();
+            if (r.isSameReceiver(head) || (attached != null && headAttached != null && attached.after(headAttached))) {
+                break;
             }
+            upToHead.add(r);
         }
-        list.add(endPosition);
+        upToHead.add(head);
+        return upToHead;
+    }
+
+    private static boolean isListed(List<DetailedJournalReceiver> receivers, JournalProcessedPosition position) {
+        return DetailedJournalReceiver.indexOf(receivers, position.getReceiver()) >= 0;
     }
 
     /**
@@ -181,16 +179,6 @@ public class ReceiverPagination {
 
     private boolean startEqualsEndAndProcessed(JournalProcessedPosition start, DetailedJournalReceiver last) {
         return start.processed() && start.getOffset().equals(last.end());
-    }
-
-    boolean containsEndPosition(List<DetailedJournalReceiver> receivers, DetailedJournalReceiver endPosition) {
-        boolean containsEndPosition = false;
-        for (int i = receivers.size() - 1; i >= 0; i--) {
-            if (receivers.get(i).info().receiver().equals(endPosition.info().receiver())) {
-                containsEndPosition = true;
-            }
-        }
-        return containsEndPosition;
     }
 
 }
