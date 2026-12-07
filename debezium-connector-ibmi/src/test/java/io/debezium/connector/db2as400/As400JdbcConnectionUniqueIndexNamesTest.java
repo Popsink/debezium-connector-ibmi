@@ -7,6 +7,7 @@ package io.debezium.connector.db2as400;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Arrays;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -89,6 +90,25 @@ class As400JdbcConnectionUniqueIndexNamesTest {
         final List<String[]> rows = List.<String[]> of(col("UK", "UK"));
 
         assertThat(As400JdbcConnection.resolveIndexColumns(ORDERS, List.of("UK        "), rows)).containsExactly("UK");
+    }
+
+    /**
+     * B's long name is X's system name: a driver returning system names gives (X, B), both resolving to B. A key
+     * on B alone is short of the index's second column.
+     */
+    @Test
+    void twoNamesLandingOnOneColumnLeaveTheTableUnkeyed() {
+        final List<String[]> rows = List.of(col("B", "X"), col("LONG_NAME", "B"));
+
+        assertThat(As400JdbcConnection.resolveIndexColumns(ORDERS, List.of("X", "B"), rows)).isEmpty();
+    }
+
+    /** Debezium leaves a null where {@code getIndexInfo} names no column, as a derived key can: no key, not a crash. */
+    @Test
+    void aNullIndexColumnLeavesTheTableUnkeyed() {
+        final List<String[]> rows = List.<String[]> of(col("SHORTK", "SHORTK"));
+
+        assertThat(As400JdbcConnection.resolveIndexColumns(ORDERS, Arrays.asList(null, "SHORTK"), rows)).isEmpty();
     }
 
     /** A key short of one index column is not unique; no key at all is the honest answer. */

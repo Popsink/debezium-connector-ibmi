@@ -400,13 +400,15 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
      * can be the system name of another, and the driver returns long names. {@code rows} are
      * {@code {long name, system name}} in ordinal order.
      *
-     * @return empty when a name matches no column, so the table is left without a key: a key missing one of
-     *         the index's columns would merge distinct rows in any keyed destination.
+     * @return empty when a name matches no column (a null one included: Debezium leaves a null where
+     *         {@code getIndexInfo} names no column), or when two names land on one column, so the table is left
+     *         without a key: a key missing one of the index's columns would merge distinct rows in any keyed
+     *         destination.
      */
     static List<String> resolveIndexColumns(TableId id, List<String> indexColumnNames, List<String[]> rows) {
         final Set<String> resolved = new HashSet<>();
         for (String name : indexColumnNames) {
-            final String wanted = name.trim();
+            final String wanted = name == null ? null : name.trim();
             final Optional<String> column = rows.stream().filter(r -> r[0].equals(wanted)).map(r -> r[0]).findFirst()
                     .or(() -> rows.stream().filter(r -> r[1].equals(wanted)).map(r -> r[0]).findFirst());
             if (column.isEmpty()) {
@@ -415,7 +417,12 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
                         rows.stream().map(r -> r[0] + "/" + r[1]).toList());
                 return List.of();
             }
-            resolved.add(column.get());
+            if (!resolved.add(column.get())) {
+                log.warn("{}: the unique index columns {} name the column {} twice, so it is read without a key; "
+                        + "table columns {}", id, indexColumnNames, column.get(),
+                        rows.stream().map(r -> r[0] + "/" + r[1]).toList());
+                return List.of();
+            }
         }
         return rows.stream().map(r -> r[0]).filter(resolved::contains).toList();
     }
