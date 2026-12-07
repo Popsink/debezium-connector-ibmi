@@ -112,10 +112,17 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
             select distinct upper(table_name), upper(replace(system_table_name, '"', ''))
             from qsys2.syspartitionstat where upper(system_table_schema)=upper(?)
             """;
-    private static final String GET_LONG_COLUMN_NAMES = """
-            SELECT COLUMN_NAME
-            FROM qsys2.SYSCOLUMNS2 WHERE SYSTEM_TABLE_SCHEMA=? AND TABLE_NAME=?
-            AND INTERNAL_FIELD_NAME IN (%s)
+    /**
+     * {@code SYSCOLUMNS}, not {@code SYSCOLUMNS2.INTERNAL_FIELD_NAME}, which only exists from 7.3 TR11 / 7.4 TR5
+     * and equals {@code SYSTEM_COLUMN_NAME} on every physical file (data-plane#7091). The list is bound twice:
+     * the index names may be long or system names. Ordinal order is the order the key had before #7091, and
+     * the key schema keeps it; {@code SYSCOLUMNS} alone returns the rows alphabetically.
+     */
+    static final String GET_INDEX_COLUMN_NAMES = """
+            SELECT COLUMN_NAME, SYSTEM_COLUMN_NAME
+            FROM qsys2.SYSCOLUMNS WHERE SYSTEM_TABLE_SCHEMA=? AND TABLE_NAME=?
+            AND (COLUMN_NAME IN (%1$s) OR SYSTEM_COLUMN_NAME IN (%1$s))
+            ORDER BY ORDINAL_POSITION
             """;
 
     private final Map<String, String> systemToLongTableName = new HashMap<>();
@@ -344,7 +351,7 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
         }
 
         final List<String> uniqueIndexNames = readTableUniqueIndices(metadata, id);
-        return uniqueIndexNames.isEmpty() ? uniqueIndexNames : mapSystemColumnNamesToLongNames(id, uniqueIndexNames);
+        return uniqueIndexNames.isEmpty() ? uniqueIndexNames : mapIndexColumnsToLongNames(id, uniqueIndexNames);
     }
 
     /** See {@link As400ConnectorConfig#DDS_KEY_REQUIRE_UNIQUE}. */
@@ -360,30 +367,57 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
         return ddsKeyReader.read(connection(), id.schema(), id.table());
     }
 
-    protected List<String> mapSystemColumnNamesToLongNames(TableId id, List<String> systemColumnNames) throws SQLException {
-        String placeholders = systemColumnNames.stream()
+    /**
+     * The long names, in ordinal order, of the columns a unique index names. jt400's {@code getIndexInfo} returns
+     * long names; a driver set up otherwise returns system names, so either resolves.
+     */
+    protected List<String> mapIndexColumnsToLongNames(TableId id, List<String> indexColumnNames) throws SQLException {
+        final String placeholders = indexColumnNames.stream()
                 .map(s -> "?")
                 .collect(Collectors.joining(", "));
-
-        String sqlStatement = String.format(GET_LONG_COLUMN_NAMES, placeholders);
-
-        return prepareQueryAndMap(sqlStatement,
+        final List<String[]> rows = prepareQueryAndMap(String.format(GET_INDEX_COLUMN_NAMES, placeholders),
                 call -> {
                     call.setString(1, id.schema());
                     call.setString(2, id.table());
-                    for (int i = 0; i < systemColumnNames.size(); i++) {
-                        call.setString(i + 3, systemColumnNames.get(i));
+                    final int n = indexColumnNames.size();
+                    for (int i = 0; i < n; i++) {
+                        call.setString(i + 3, indexColumnNames.get(i));
+                        call.setString(i + 3 + n, indexColumnNames.get(i));
                     }
                 },
-                this::extractResultSet);
+                rs -> {
+                    final List<String[]> longAndSystemNames = new ArrayList<>();
+                    while (rs.next()) {
+                        longAndSystemNames.add(new String[]{ rs.getString(1).trim(), rs.getString(2).trim() });
+                    }
+                    return longAndSystemNames;
+                });
+        return resolveIndexColumns(id, indexColumnNames, rows);
     }
 
-    private List<String> extractResultSet(ResultSet rs) throws SQLException {
-        final List<String> indexColumns = new ArrayList<>();
-        while (rs.next()) {
-            indexColumns.add(rs.getString(1).trim());
+    /**
+     * Resolves each index name on a column's long name first, then on its system name: the name of one column
+     * can be the system name of another, and the driver returns long names. {@code rows} are
+     * {@code {long name, system name}} in ordinal order.
+     *
+     * @return empty when a name matches no column, so the table is left without a key: a key missing one of
+     *         the index's columns would merge distinct rows in any keyed destination.
+     */
+    static List<String> resolveIndexColumns(TableId id, List<String> indexColumnNames, List<String[]> rows) {
+        final Set<String> resolved = new HashSet<>();
+        for (String name : indexColumnNames) {
+            final String wanted = name.trim();
+            final Optional<String> column = rows.stream().filter(r -> r[0].equals(wanted)).map(r -> r[0]).findFirst()
+                    .or(() -> rows.stream().filter(r -> r[1].equals(wanted)).map(r -> r[0]).findFirst());
+            if (column.isEmpty()) {
+                log.warn("{}: the unique index column {} matches no column of the table, so it is read without a key; "
+                        + "index columns {}, table columns {}", id, wanted, indexColumnNames,
+                        rows.stream().map(r -> r[0] + "/" + r[1]).toList());
+                return List.of();
+            }
+            resolved.add(column.get());
         }
-        return indexColumns;
+        return rows.stream().map(r -> r[0]).filter(resolved::contains).toList();
     }
 
     @Override

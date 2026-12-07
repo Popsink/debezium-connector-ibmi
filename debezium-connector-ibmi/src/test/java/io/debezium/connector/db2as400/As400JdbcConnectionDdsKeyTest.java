@@ -41,7 +41,7 @@ class As400JdbcConnectionDdsKeyTest {
         doReturn(sqlPrimaryKey).when(connection).readPrimaryKeyNames(metadata, ORDERS);
         doReturn(ddsKey).when(connection).readDdsKey(ORDERS);
         doReturn(uniqueIndex).when(connection).readTableUniqueIndices(metadata, ORDERS);
-        doReturn(List.of("LONG_UIDX")).when(connection).mapSystemColumnNamesToLongNames(ORDERS, uniqueIndex);
+        doReturn(List.of("LONG_UIDX")).when(connection).mapIndexColumnsToLongNames(ORDERS, uniqueIndex);
         doReturn(true).when(connection).isUniqueDdsKeyRequired();
     }
 
@@ -82,7 +82,7 @@ class As400JdbcConnectionDdsKeyTest {
         given(List.of(), new DdsKey(List.of("ACCOUNT"), false), List.of("UIDX"));
 
         assertThat(connection.readPrimaryKeyOrUniqueIndexNames(metadata, ORDERS)).isEmpty();
-        verify(connection, never()).mapSystemColumnNamesToLongNames(any(), any());
+        verify(connection, never()).mapIndexColumnsToLongNames(any(), any());
     }
 
     /** A file with no keyed access path at all still reaches the unique indices, as it always did. */
