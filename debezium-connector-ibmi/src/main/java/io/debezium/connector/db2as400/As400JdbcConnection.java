@@ -400,8 +400,8 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
      * can be the system name of another, and the driver returns long names. {@code rows} are
      * {@code {long name, system name}} in ordinal order.
      *
-     * @return empty when a name matches no column (a null one included: Debezium leaves a null where
-     *         {@code getIndexInfo} names no column), or when two names land on one column, so the table is left
+     * @return empty when a name matches no column (a null one included: Debezium pads a position
+     *         {@code getIndexInfo} skipped with one), or when two names land on one column, so the table is left
      *         without a key: a key missing one of the index's columns would merge distinct rows in any keyed
      *         destination.
      */
@@ -425,6 +425,19 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
             }
         }
         return rows.stream().map(r -> r[0]).filter(resolved::contains).toList();
+    }
+
+    /**
+     * Refuses a unique index whose key names no column, as a derived key can: Debezium drops such a row, so a
+     * trailing one left a key short of it, unique no longer (data-plane#7091). The next unique index is taken.
+     */
+    @Override
+    protected boolean isTableUniqueIndexIncluded(String indexName, String columnName) {
+        if (columnName == null) {
+            log.warn("The unique index {} has a key naming no column, so it is not used as a record key", indexName);
+            return false;
+        }
+        return true;
     }
 
     @Override

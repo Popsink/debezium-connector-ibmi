@@ -103,7 +103,7 @@ class As400JdbcConnectionUniqueIndexNamesTest {
         assertThat(As400JdbcConnection.resolveIndexColumns(ORDERS, List.of("X", "B"), rows)).isEmpty();
     }
 
-    /** Debezium leaves a null where {@code getIndexInfo} names no column, as a derived key can: no key, not a crash. */
+    /** Debezium pads a key position {@code getIndexInfo} skipped with a null: no key, not a crash. */
     @Test
     void aNullIndexColumnLeavesTheTableUnkeyed() {
         final List<String[]> rows = List.<String[]> of(col("SHORTK", "SHORTK"));
