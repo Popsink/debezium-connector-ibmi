@@ -112,6 +112,11 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
             select distinct upper(table_name), upper(replace(system_table_name, '"', ''))
             from qsys2.syspartitionstat where upper(system_table_schema)=upper(?)
             """;
+    /** Matched as loosely as {@link #TABLES_WITH_MEMBERS}. */
+    private static final String MEMBER_COUNT = """
+            select count(*) from qsys2.syspartitionstat
+            where upper(system_table_schema)=upper(?) and upper(replace(system_table_name, '"', ''))=upper(?)
+            """;
     /**
      * {@code SYSCOLUMNS}, not {@code SYSCOLUMNS2.INTERNAL_FIELD_NAME}, which only exists from 7.3 TR11 / 7.4 TR5
      * and equals {@code SYSTEM_COLUMN_NAME} on every physical file (data-plane#7091). The list is bound twice:
@@ -314,6 +319,16 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
                     }
                     return names;
                 });
+    }
+
+    /** Read live, never cached: a member can be added while the connector runs. */
+    public int memberCount(String schemaName, String systemTableName) throws SQLException {
+        return prepareQueryAndMap(MEMBER_COUNT,
+                call -> {
+                    call.setString(1, schemaName);
+                    call.setString(2, systemTableName);
+                },
+                rs -> rs.next() ? rs.getInt(1) : 0);
     }
 
     public String getRealDatabaseName() {

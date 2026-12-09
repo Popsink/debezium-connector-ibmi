@@ -62,11 +62,13 @@ import io.debezium.ibmi.db2.journal.retrieve.rjne0200.OffsetStatus;
 public class RetrieveJournal {
     private static final Logger log = LoggerFactory.getLogger(RetrieveJournal.class);
 
+    /** {@code F.CR}: a member emptied in one operation (CLRPFM, a fast DELETE, TRUNCATE) journals no row delete */
     private static final JournalCode[] REQUIRED_JOURNAL_CODES = new JournalCode[]{ JournalCode.D, JournalCode.R,
-            JournalCode.C };
+            JournalCode.C, JournalCode.F };
     private static final JournalEntryType[] REQURED_ENTRY_TYPES = new JournalEntryType[]{ JournalEntryType.PT,
             JournalEntryType.PX, JournalEntryType.UP, JournalEntryType.UB, JournalEntryType.DL, JournalEntryType.DR,
-            JournalEntryType.CT, JournalEntryType.CG, JournalEntryType.SC, JournalEntryType.CM, JournalEntryType.RB };
+            JournalEntryType.CT, JournalEntryType.CG, JournalEntryType.SC, JournalEntryType.CM, JournalEntryType.RB,
+            JournalEntryType.CR };
     /** commit entries belong to no file: a file filter drops them all unless they ignore it */
     private static final Set<JournalCode> COMMIT_ENTRIES = Set.of(JournalCode.C);
     /** how many polls a refused range is recalculated for before the caller has to decide what it means */

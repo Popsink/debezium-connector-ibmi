@@ -30,6 +30,7 @@ Patches that upstream accepts are dropped from the fork at the next rebase. Upst
 | A DDS keyed access path only keys records when the file requires unique keys, `dds.key.require.unique` (#96) | Candidate for upstream (#93) |
 | Time-bounded streaming retries per kind of failure, CPF7007 member locks waited out, rejected sign-ons not retried (#107) | Popsink-only for now; tuned for an orchestrator that restarts a failed engine |
 | Journal regime line at task start, journal rates in the diagnostics and as gauges, measured recovery cost in the recovery warnings (#87) | Candidate for upstream (#93) |
+| A file emptied in one operation (`CLRPFM`, fast `DELETE`, `TRUNCATE`) sent as a truncate event (Popsink/data-plane#7024) | Popsink-only for now; upstream drafts the same in debezium/debezium-connector-ibmi#114 |
 
 Already accepted upstream and no longer carried here: persist and load the incremental snapshot status (debezium/dbz#1861) and the reliable connection close that clears the prepared-statement cache (debezium/dbz#2204).
 
@@ -261,6 +262,30 @@ longer than 8 hours.
 **Rejected sign-ons** are not retried at all, by the streaming loop or by Debezium: reconnecting reports
 them as an `IOException`, but no retry can fix them, and each attempt is one more failed sign-on counted
 towards the system's limit (`QMAXSIGN`), which can disable the profile.
+
+## Files emptied in one operation
+
+IBM i journals no row delete when a file is emptied in one operation, only one file-level entry (measured
+on IBM i 7.5 by `RetrieveJournalClearIT`):
+
+| Operation | Journal entry |
+|---|---|
+| `CLRPFM`; `DELETE` without `WHERE` or `TRUNCATE TABLE` outside commitment control | `F.CR`, member cleared |
+| `DELETE` without `WHERE` under commitment control | `D.CG`, change type `3` |
+| `TRUNCATE TABLE` under commitment control | `D.CG`, change type `8` |
+
+A `DELETE` without `WHERE` only takes this path above the fast-delete threshold (QAQQINI
+`SQL_FAST_DELETE_ROW_COUNT`); below it, it deletes row by row.
+
+Each becomes a Debezium truncate event (`op=t`, no key, no `before` or `after`), which Debezium's
+default `skipped.operations=t` drops: set `skipped.operations=none` to send it. Without it, a destination
+keeps every row the source emptied. The truncate takes the place of the clear among the row changes:
+under `transaction.management` it waits for its commit and a rollback drops it; without it, it is sent
+in journal order like the row changes, so a clear rolled back afterwards still empties the destination.
+
+A truncate empties the whole table, so the clear of one member of a multi-member file is not sent: a
+WARN names the table, the member and the member count, and the rows of that member stay at the
+destination.
 
 ## Tables that cannot be captured
 
