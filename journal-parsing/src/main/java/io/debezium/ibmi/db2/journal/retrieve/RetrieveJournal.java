@@ -62,7 +62,7 @@ import io.debezium.ibmi.db2.journal.retrieve.rjne0200.OffsetStatus;
 public class RetrieveJournal {
     private static final Logger log = LoggerFactory.getLogger(RetrieveJournal.class);
 
-    /** {@code F.CR}: a member emptied in one operation (CLRPFM, a fast DELETE, TRUNCATE) journals no row delete */
+    /** {@code F.CR}: a member emptied in one operation outside commitment control; inside it, see {@link FileChangeDecoder} */
     private static final JournalCode[] REQUIRED_JOURNAL_CODES = new JournalCode[]{ JournalCode.D, JournalCode.R,
             JournalCode.C, JournalCode.F };
     private static final JournalEntryType[] REQURED_ENTRY_TYPES = new JournalEntryType[]{ JournalEntryType.PT,

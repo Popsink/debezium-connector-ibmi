@@ -24,6 +24,7 @@ import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
@@ -45,6 +46,11 @@ import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.relational.TableId;
 import io.debezium.relational.TableSchema;
 import io.debezium.util.Clock;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 /**
  * A file emptied in one operation journals no row delete, only one file-level entry (Popsink/data-plane#7024):
@@ -215,6 +221,25 @@ public class As400StreamingChangeEventSourceTruncateTest {
                 commitEntry(JournalEntryType.ROLLBACK));
 
         assertThat(streamed.dispatched()).isEmpty();
+    }
+
+    @Test
+    void aClearWhoseTransactionBeganBeforeThePositionIsDroppedWithAWarning() throws Exception {
+        final Logger logger = (Logger) LoggerFactory.getLogger(As400StreamingChangeEventSource.class);
+        final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            // no START_COMMIT: the task started inside the transaction
+            final Streamed streamed = stream(true, jdbcWithMembers(1), fileChange('8', CYCLE), commitEntry(JournalEntryType.END_COMMIT));
+
+            assertThat(streamed.dispatched()).isEmpty();
+            assertThat(logs.list).filteredOn(e -> e.getLevel() == Level.WARN).singleElement()
+                    .satisfies(e -> assertThat(e.getFormattedMessage()).contains("TRUNCATE", LIBRARY + "." + TABLE, CYCLE.toString()));
+        }
+        finally {
+            logger.detachAppender(logs);
+        }
     }
 
     @Test

@@ -594,10 +594,14 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
         }
         log.debug("{} event id {} in transaction {} table {}, buffering it", operation, offsetContext.getPosition(), txId, tableId);
         final List<As400ChangeRecord> bufferList = bufferRecordMap.get(txId);
-        if (bufferList != null) {
-            bufferList.add(new As400ChangeRecord(partition, tableId, new As400ChangeRecordEmitter(partition,
-                    new As400OffsetContextSnapshot(offsetContext), operation, before, after, clock, connectorConfig, row)));
+        if (bufferList == null) {
+            // its start commit was never read: the transaction began before the position the connector started from
+            log.warn("{} on {} at journal entry {} is dropped: its transaction {} began before the position this task started from, "
+                    + "so it has no buffer to wait in for its commit", operation, tableId, eheader.getSequenceNumber(), txId);
+            return;
         }
+        bufferList.add(new As400ChangeRecord(partition, tableId, new As400ChangeRecordEmitter(partition,
+                new As400OffsetContextSnapshot(offsetContext), operation, before, after, clock, connectorConfig, row)));
     }
 
     /**
