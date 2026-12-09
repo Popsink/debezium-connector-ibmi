@@ -29,7 +29,7 @@ public class ReceiverPagination {
     private final BigInteger maxServerSideEntriesBI;
     private DetailedJournalReceiver cachedEndPosition;
     private List<DetailedJournalReceiver> cachedReceivers = null;
-    /** the journal head the last range was resolved against; null before the first one, or when the probe cut it short */
+    /** the journal head the last range was resolved against; null before the first one */
     private JournalPosition head;
 
     ReceiverPagination(JournalInfoRetrieval journalInfoRetrieval, int maxServerSideEntries, JournalInfo journalInfo) {
@@ -41,8 +41,7 @@ public class ReceiverPagination {
     Optional<PositionRange> findRange(AS400 as400, JournalProcessedPosition startPosition) throws Exception {
         final Optional<DetailedJournalReceiver> endPositionOpt = journalInfoRetrieval.getDelayedDetailedJournalReceiver(as400, journalInfo);
         if (endPositionOpt.isPresent()) {
-            // a proven head the probe's buffer cut short is not where the readable journal ends
-            head = journalInfoRetrieval.headCutShort(journalInfo) ? null : JournalPosition.endPosition(endPositionOpt.get());
+            head = JournalPosition.endPosition(endPositionOpt.get());
             return Optional.ofNullable(_findRange(as400, startPosition, endPositionOpt.get()));
         }
         return Optional.empty();
@@ -55,6 +54,21 @@ public class ReceiverPagination {
      */
     boolean endsAtHead(PositionRange range) {
         return head != null && head.equals(range.end());
+    }
+
+    /**
+     * Whether everything in the range up to its end is known to be readable, so that a read the server ends
+     * without a continuation has seen all of it. True unless the journal caches and the range ends on the
+     * receiver the head was resolved on, still attached then: the server returns only the entries the journal
+     * cache has written out and answers with a short block, or none, for the rest (issue #103). A range on a
+     * receiver detached before the head's is read to its end, as a receiver change writes the cache out
+     * (Popsink/data-plane#6400, #6877). Unknown before a first head has been resolved, so not proven then.
+     */
+    boolean endProven(PositionRange range) {
+        if (!journalInfoRetrieval.isCaching(journalInfo)) {
+            return true;
+        }
+        return head != null && !head.receiver().equals(range.end().receiver());
     }
 
     PositionRange _findRange(AS400 as400, JournalProcessedPosition startPosition, DetailedJournalReceiver endPosition) throws Exception {
@@ -90,7 +104,13 @@ public class ReceiverPagination {
             return null;
         }
         log.debug("end {} journals {}", endPosition, upToHead);
-        return findPosition(startPosition, maxServerSideEntriesBI, upToHead).orElseThrow();
+        final PositionRange range = findPosition(startPosition, maxServerSideEntriesBI, upToHead).orElseThrow();
+        if (journalInfoRetrieval.isCaching(journalInfo) && endPosition.info().receiver().equals(range.end().receiver())) {
+            // not cut at max.entries: its end is not proven (endProven), so a read finding none of the captured
+            // files' entries in a cut range could not move past it, while entries flushed beyond it wait
+            return new PositionRange(range.fromBeginning(), range.start(), JournalPosition.endPosition(endPosition));
+        }
+        return range;
     }
 
     /**

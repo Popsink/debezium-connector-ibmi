@@ -106,18 +106,6 @@ class RetrieveJournalReachedHeadTest {
         assertTrue(rj.reachedHead());
     }
 
-    /** On a caching journal, a proven head the probe's buffer stopped short of what is already readable. */
-    @Test
-    void aProvenHeadCutShortByTheProbeIsNotTheHead() throws Exception {
-        final RetrieveJournal rj = retrieveJournal(RetrieveConfig.DEFAULT_MAX_SERVER_SIDE_ENTRIES);
-        when(journalInfoRetrieval.headCutShort(any())).thenReturn(true);
-        answers.add(rangeRead());
-
-        assertEquals(RetrievalState.Success, rj.retrieveJournal(at(ATTACHED, 10)));
-        assertEquals(BigInteger.valueOf(HEAD), ranges.get(0).end().offset());
-        assertFalse(rj.reachedHead(), "more is readable past it, the next read follows straight on");
-    }
-
     @Test
     void aRangeCutAtMaxEntriesDidNotReachTheHead() throws Exception {
         final RetrieveJournal rj = retrieveJournal(20);

@@ -362,7 +362,7 @@ keep their last measured values.
 At task start one `INFO` line states the journal regime and what the retained chain holds:
 
 ```
-Journal LIB/QSQJRN: caching=true, head=proven by probe (timer if the probe is refused), cacheWait=25000ms,
+Journal LIB/QSQJRN: caching=true, head=proven by the read, cacheWait=25000ms,
   additionalDelay=0ms, effectiveHeadDelay=25000ms, receivers=424, retention=64.7h, retainedEntries=3525020805,
   averageProduction=15129/s, medianRoll=7.3min, oldest=RCVLIB/RCV0001, attached=RCVLIB/RCV0424
 ```
@@ -371,16 +371,16 @@ Journal LIB/QSQJRN: caching=true, head=proven by probe (timer if the probe is re
 system's journal cache wait on a caching journal). A journal that does not cache is read on the timer;
 fast-rolling receivers on a caching journal are what exposed connectors to the reset of issue #79.
 
-On a caching journal the head is proven readable by a probe filtered on the captured tables, so it only
-moves when one of them has an entry written out of the cache, or when the receiver changes: that writes the
-cache out, so every receiver detached before the attached one is readable up to its end. While the captured
-tables are quiet the position waits at the proven head, at worst at the end of the receiver before the
-attached one. Captured rows written before the first poll that sees the attached receiver (after a restart,
-or right after a receiver change) wait for the next captured entry or receiver change. A proven head that
-has not moved for longer than the cache wait while the journal moved on is logged once at `INFO`
-(Popsink/data-plane#6400). The diagnostics line shows it as `proven head` next to the live `current
-receiver`, and `behind` counts the entries up to it, receiver by receiver, or up to live while the probe's
-buffer cuts the proven head short.
+On a caching journal the server only returns an entry once the journal cache has written it out, and answers
+"no entries", or a short block, for what it still holds (issue #103). The read asks for the range up to the live
+head and proves the head itself: entries leave the cache in sequence order, so on the attached receiver the
+position moves only as far as the last entry the server returned, and the next read starts there. A receiver
+change writes the cache out, so a range on a detached receiver is read to its end. While the captured tables
+are quiet the position waits at their last entry, at worst at the end of the receiver before the attached one
+(Popsink/data-plane#6400). There is one journal-entry call per poll and catch-up is bounded by `buffer.size`
+alone (Popsink/data-plane#6877); a range on the attached receiver is not cut at `max.entries`. The diagnostics
+line says whether the last read was `at readable head`, and `behind` is zero then: what lies between the
+position and live is still in the cache or belongs to no captured table.
 
 When the lag (`behind`, `JournalBehind`) has grown for three consecutive samples with a full buffer
 every call, the connector logs `CANNOT CATCH UP` at WARN and exposes the count as

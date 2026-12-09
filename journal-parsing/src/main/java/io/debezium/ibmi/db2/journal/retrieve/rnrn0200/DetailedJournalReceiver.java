@@ -27,7 +27,7 @@ public record DetailedJournalReceiver(JournalReceiverInfo info, BigInteger start
                 this.maxEntryLength, this.numberOfEntries);
     }
 
-    /** This receiver seen only up to {@code end}: the head the journal cache has flushed, below the live one. */
+    /** This receiver seen only up to {@code end}. */
     public DetailedJournalReceiver withEnd(BigInteger end) {
         return new DetailedJournalReceiver(info, start, end, nextReceiver, maxEntryLength, numberOfEntries);
     }
