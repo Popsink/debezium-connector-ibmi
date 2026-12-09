@@ -383,6 +383,9 @@ public class RetrievalCriteria {
         CT("CT", "file created"),
         CG("CG", "file changed"),
 
+        // F journal types file member operations
+        CR("CR", "Physical file member cleared"),
+
         // C journal type commit control
         SC("SC", "start commit"),
         CM("CM", "end commit"),

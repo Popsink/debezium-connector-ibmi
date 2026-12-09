@@ -48,13 +48,23 @@ class RetrieveJournalReadCriteriaTest {
         before.init();
         before.filterJournalEntryType(new JournalEntryType[]{ JournalEntryType.PT, JournalEntryType.PX, JournalEntryType.UP,
                 JournalEntryType.UB, JournalEntryType.DL, JournalEntryType.DR, JournalEntryType.CT, JournalEntryType.CG,
-                JournalEntryType.SC, JournalEntryType.CM, JournalEntryType.RB });
-        before.filterJournalCodes(new JournalCode[]{ JournalCode.D, JournalCode.R, JournalCode.C });
+                JournalEntryType.SC, JournalEntryType.CM, JournalEntryType.RB, JournalEntryType.CR });
+        before.filterJournalCodes(new JournalCode[]{ JournalCode.D, JournalCode.R, JournalCode.C, JournalCode.F });
         before.withFileFilters(FILES);
         before.withRange(RANGE);
 
         assertArrayEquals(before.build()[4].getInputData(), criteria(false, FILES));
         assertFalse(text(criteria(false, FILES)).contains("*IGNFILSLT"));
+    }
+
+    /** A file emptied in one operation journals only an {@code F.CR} (Popsink/data-plane#7024). */
+    @Test
+    void aMemberClearIsReadForTheCapturedFilesOnly() {
+        for (final boolean transactions : new boolean[]{ false, true }) {
+            final String criteria = text(criteria(transactions, FILES));
+            assertTrue(criteria.contains("F         *ALLSLT   "), criteria);
+            assertTrue(criteria.contains("CR        "), criteria);
+        }
     }
 
     /** Past 300 files there is no file selection for the commit entries to ignore. */

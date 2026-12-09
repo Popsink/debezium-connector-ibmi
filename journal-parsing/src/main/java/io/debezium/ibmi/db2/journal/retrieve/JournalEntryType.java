@@ -23,6 +23,7 @@ public enum JournalEntryType {
     START_COMMIT("C.SC"),
     END_COMMIT("C.CM"),
     ROLLBACK("C.RB"),
+    MEMBER_CLEARED("F.CR"),
     OPEN("F.OP"),
     CLOSE("F.CL");
 

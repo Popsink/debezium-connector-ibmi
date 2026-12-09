@@ -113,6 +113,14 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
             from qsys2.syspartitionstat where upper(system_table_schema)=upper(?)
             """;
     /**
+     * Run on every clear, so the schema is matched exactly (the journal gives its system name): wrapped in
+     * {@code upper()} like {@link #TABLES_WITH_MEMBERS}, it took 0.6 s a call on PUB400, 0.17 s like this.
+     */
+    private static final String MEMBER_COUNT = """
+            select count(*) from qsys2.syspartitionstat
+            where system_table_schema=? and upper(replace(system_table_name, '"', ''))=upper(?)
+            """;
+    /**
      * {@code SYSCOLUMNS}, not {@code SYSCOLUMNS2.INTERNAL_FIELD_NAME}, which only exists from 7.3 TR11 / 7.4 TR5
      * and equals {@code SYSTEM_COLUMN_NAME} on every physical file (data-plane#7091). The list is bound twice:
      * the index names may be long or system names. Ordinal order is the order the key had before #7091, and
@@ -314,6 +322,16 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
                     }
                     return names;
                 });
+    }
+
+    /** Read live, never cached: a member can be added while the connector runs. */
+    public int memberCount(String schemaName, String systemTableName) throws SQLException {
+        return prepareQueryAndMap(MEMBER_COUNT,
+                call -> {
+                    call.setString(1, schemaName);
+                    call.setString(2, systemTableName);
+                },
+                rs -> rs.next() ? rs.getInt(1) : 0);
     }
 
     public String getRealDatabaseName() {

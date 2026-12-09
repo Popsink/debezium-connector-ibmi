@@ -6,6 +6,7 @@
 package io.debezium.connector.db2as400;
 
 import java.io.IOException;
+import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -28,6 +29,7 @@ import io.debezium.connector.db2as400.As400ConnectorConfig.UnavailablePositionRe
 import io.debezium.connector.db2as400.As400RpcConnection.BlockingReceiverConsumer;
 import io.debezium.data.Envelope.Operation;
 import io.debezium.ibmi.db2.journal.data.types.Diagnostics;
+import io.debezium.ibmi.db2.journal.retrieve.FileChangeDecoder;
 import io.debezium.ibmi.db2.journal.retrieve.JournalEntryType;
 import io.debezium.ibmi.db2.journal.retrieve.JournalProcessedPosition;
 import io.debezium.ibmi.db2.journal.retrieve.RetrievalState;
@@ -35,6 +37,7 @@ import io.debezium.ibmi.db2.journal.retrieve.exception.FatalException;
 import io.debezium.ibmi.db2.journal.retrieve.exception.InvalidJournalRangeException;
 import io.debezium.ibmi.db2.journal.retrieve.exception.LostJournalException;
 import io.debezium.ibmi.db2.journal.retrieve.exception.ObjectLockedException;
+import io.debezium.ibmi.db2.journal.retrieve.rjne0200.EntryHeader;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
@@ -60,6 +63,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
     private static final Logger log = LoggerFactory.getLogger(As400StreamingChangeEventSource.class);
 
     private final HashMap<String, Object[]> beforeMap = new HashMap<>();
+    private final FileChangeDecoder fileChanges = new FileChangeDecoder();
     private static Set<Character> alwaysProcess = Stream.of('J', 'C').collect(Collectors.toCollection(HashSet::new));
 
     /**
@@ -482,6 +486,13 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                         // table has changed - reload schema
                         schema.clearCache(tableId.table(), tableId.schema());
                         schema.getRecordFormat(tableId.table(), tableId.schema());
+                        if (journalEntryType == JournalEntryType.FILE_CHANGE && FileChangeDecoder.emptiesFile(r.decode(fileChanges))) {
+                            truncate(partition, offsetContext, tableId, eheader, row);
+                        }
+                    }
+                        break;
+                    case MEMBER_CLEARED: {
+                        truncate(partition, offsetContext, tableId, eheader, row);
                     }
                         break;
                     case BEFORE_IMAGE: {
@@ -498,71 +509,14 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                         final Object[] dataNext = r.decode(schema.getFileDecoder());
 
                         offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
-
-                        final String txId = eheader.getCommitCycle().toString();
-
-                        log.debug("update event id {} tx {} table {}", nextOffset, txId, tableId);
-                        if ("0".equals(txId) || !connectorConfig.isTransactionMgmtEnabled()) {
-                            log.debug("update not in transaction, dispatching it");
-                            final TransactionContext txc = txMap.get(txId);
-                            offsetContext.setTransaction(txc);
-                            if (txc != null) {
-                                txc.event(tableId);
-                            }
-                            dispatcher.dispatchDataChangeEvent(partition, tableId, new As400ChangeRecordEmitter(partition,
-                                    offsetContext, Operation.UPDATE, dataBefore, dataNext, clock, connectorConfig, row));
-                        }
-                        else {
-                            log.debug("update in transaction {}, buffering it", txId);
-                            final TransactionContext txc = txMap.get(txId);
-                            offsetContext.setTransaction(txc);
-                            if (txc != null) {
-                                txc.event(tableId);
-                            }
-                            final As400OffsetContextSnapshot snapshot = new As400OffsetContextSnapshot(offsetContext);
-                            List<As400ChangeRecord> bufferList = bufferRecordMap.get(txId);
-                            if (bufferList != null) {
-                                bufferList.add(new As400ChangeRecord(partition, tableId,
-                                        new As400ChangeRecordEmitter(partition, snapshot, Operation.UPDATE, dataBefore, dataNext, clock, connectorConfig, row)));
-                                log.debug("Buffer list for transaction {}: {}", txId, bufferList);
-                            }
-                        }
+                        dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.UPDATE, dataBefore, dataNext, row);
                     }
                         break;
                     case ADD_ROW1, ADD_ROW2: {
                         // record added
                         final Object[] dataNext = r.decode(schema.getFileDecoder());
                         offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
-
-                        final String txId = eheader.getCommitCycle().toString();
-
-                        log.debug("insert event id {} tx {} table {}", offsetContext.getPosition(), txId,
-                                tableId);
-                        if ("0".equals(txId) || !connectorConfig.isTransactionMgmtEnabled()) {
-                            log.debug("insert not in transaction, dispatching it");
-                            final TransactionContext txc = txMap.get(txId);
-                            offsetContext.setTransaction(txc);
-                            if (txc != null) {
-                                txc.event(tableId);
-                            }
-                            dispatcher.dispatchDataChangeEvent(partition, tableId, new As400ChangeRecordEmitter(partition,
-                                    offsetContext, Operation.CREATE, null, dataNext, clock, connectorConfig, row));
-                        }
-                        else {
-                            log.debug("insert in transaction {}, buffering it", txId);
-                            final TransactionContext txc = txMap.get(txId);
-                            offsetContext.setTransaction(txc);
-                            if (txc != null) {
-                                txc.event(tableId);
-                            }
-                            final As400OffsetContextSnapshot snapshot = new As400OffsetContextSnapshot(offsetContext);
-                            List<As400ChangeRecord> bufferList = bufferRecordMap.get(txId);
-                            if (bufferList != null) {
-                                bufferList.add(new As400ChangeRecord(partition, tableId, new As400ChangeRecordEmitter(partition,
-                                        snapshot, Operation.CREATE, null, dataNext, clock, connectorConfig, row)));
-                                log.debug("Buffer list for transaction {}: {}", txId, bufferRecordMap.get(txId));
-                            }
-                        }
+                        dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.CREATE, null, dataNext, row);
                     }
                         break;
                     case DELETE_ROW: {
@@ -570,36 +524,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                         final Object[] dataBefore = r.decode(schema.getFileDecoder());
 
                         offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
-
-                        final String txId = eheader.getCommitCycle().toString();
-
-                        log.debug("delete event id {} tx {} table {}", offsetContext.getPosition(), txId,
-                                tableId);
-                        if ("0".equals(txId) || !connectorConfig.isTransactionMgmtEnabled()) {
-                            log.debug("delete not in transaction, dispatching it");
-                            final TransactionContext txc = txMap.get(txId);
-                            offsetContext.setTransaction(txc);
-                            if (txc != null) {
-                                txc.event(tableId);
-                            }
-                            dispatcher.dispatchDataChangeEvent(partition, tableId, new As400ChangeRecordEmitter(partition,
-                                    offsetContext, Operation.DELETE, dataBefore, null, clock, connectorConfig, row));
-                        }
-                        else {
-                            log.debug("delete in transaction {}, buffering it", txId);
-                            final TransactionContext txc = txMap.get(txId);
-                            offsetContext.setTransaction(txc);
-                            if (txc != null) {
-                                txc.event(tableId);
-                            }
-                            final As400OffsetContextSnapshot snapshot = new As400OffsetContextSnapshot(offsetContext);
-                            List<As400ChangeRecord> bufferList = bufferRecordMap.get(txId);
-                            if (bufferList != null) {
-                                bufferList.add(new As400ChangeRecord(partition, tableId,
-                                        new As400ChangeRecordEmitter(partition, snapshot, Operation.DELETE, dataBefore, null, clock, connectorConfig, row)));
-                                log.debug("Buffer list for transaction {}: {}", txId, bufferRecordMap.get(txId));
-                            }
-                        }
+                        dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.DELETE, dataBefore, null, row);
                     }
                         break;
                     case ROLLBACK_DELETE_ROW: {
@@ -649,6 +574,67 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                         + r.currentRecordImageHex(Diagnostics.MAX_LOGGED_RECORD_BYTES), e);
             }
         };
+    }
+
+    /** Sends the change now, or, under {@code transaction.management}, keeps it until its transaction commits. */
+    private void dispatchOrBuffer(As400Partition partition, As400OffsetContext offsetContext, TableId tableId, EntryHeader eheader,
+                                  Operation operation, Object[] before, Object[] after, RowAttribution row)
+            throws InterruptedException {
+        final String txId = eheader.getCommitCycle().toString();
+        final TransactionContext txc = txMap.get(txId);
+        offsetContext.setTransaction(txc);
+        if (txc != null) {
+            txc.event(tableId);
+        }
+        if ("0".equals(txId) || !connectorConfig.isTransactionMgmtEnabled()) {
+            log.debug("{} event id {} tx {} table {} not in transaction, dispatching it", operation, offsetContext.getPosition(), txId, tableId);
+            dispatcher.dispatchDataChangeEvent(partition, tableId, new As400ChangeRecordEmitter(partition,
+                    offsetContext, operation, before, after, clock, connectorConfig, row));
+            return;
+        }
+        log.debug("{} event id {} in transaction {} table {}, buffering it", operation, offsetContext.getPosition(), txId, tableId);
+        final List<As400ChangeRecord> bufferList = bufferRecordMap.get(txId);
+        if (bufferList == null) {
+            // its start commit was never read: the transaction began before the position the connector started from
+            log.warn("{} on {} at journal entry {} is dropped: its transaction {} began before the position this task started from, "
+                    + "so it has no buffer to wait in for its commit", operation, tableId, eheader.getSequenceNumber(), txId);
+            return;
+        }
+        bufferList.add(new As400ChangeRecord(partition, tableId, new As400ChangeRecordEmitter(partition,
+                new As400OffsetContextSnapshot(offsetContext), operation, before, after, clock, connectorConfig, row)));
+    }
+
+    /**
+     * A file emptied in one operation journals no row delete (Popsink/data-plane#7024): it becomes a truncate,
+     * which Debezium's default {@code skipped.operations} drops. A truncate empties the whole table downstream,
+     * so the clear of one member of a multi-member file is not sent.
+     */
+    private void truncate(As400Partition partition, As400OffsetContext offsetContext, TableId tableId, EntryHeader eheader, RowAttribution row)
+            throws IOException, InterruptedException {
+        final int members;
+        try {
+            members = jdbcConnection.memberCount(eheader.getLibrary(), eheader.getFile());
+        }
+        catch (final SQLException e) {
+            // retried from this entry: skipped, the destination would keep every row the source emptied
+            throw new IOException(String.format("could not count the members of %s, emptied at journal entry %s", tableId, eheader.getSequenceNumber()), e);
+        }
+        if (members != 1) {
+            log.warn("{} was emptied at journal entry {} (member '{}'), but its file has {} members: a truncate would empty the whole table "
+                    + "at the destination, so none is sent and the rows this clear removed stay there", tableId, eheader.getSequenceNumber(),
+                    eheader.getMember(), members);
+            return;
+        }
+        // no row image to decode, which is what registers the table's schema for a row
+        if (schema.getFileDecoder().getRecordFormat(eheader.getFile(), eheader.getLibrary()).isEmpty()) {
+            log.warn("{} was emptied at journal entry {}, but its structure can no longer be read: no truncate is sent", tableId,
+                    eheader.getSequenceNumber());
+            return;
+        }
+        log.info("{} emptied at journal entry {} ({}.{}): a truncate, unless skipped.operations drops it", tableId, eheader.getSequenceNumber(), eheader.getJournalCode(),
+                eheader.getEntryType());
+        offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
+        dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.TRUNCATE, null, null, row);
     }
 
     private void handleTransaction(String txId) throws InterruptedException {
