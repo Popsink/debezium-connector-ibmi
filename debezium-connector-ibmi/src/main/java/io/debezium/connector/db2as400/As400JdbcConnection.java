@@ -112,10 +112,13 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
             select distinct upper(table_name), upper(replace(system_table_name, '"', ''))
             from qsys2.syspartitionstat where upper(system_table_schema)=upper(?)
             """;
-    /** Matched as loosely as {@link #TABLES_WITH_MEMBERS}. */
+    /**
+     * Run on every clear, so the schema is matched exactly (the journal gives its system name): wrapped in
+     * {@code upper()} like {@link #TABLES_WITH_MEMBERS}, it took 0.6 s a call on PUB400, 0.17 s like this.
+     */
     private static final String MEMBER_COUNT = """
             select count(*) from qsys2.syspartitionstat
-            where upper(system_table_schema)=upper(?) and upper(replace(system_table_name, '"', ''))=upper(?)
+            where system_table_schema=? and upper(replace(system_table_name, '"', ''))=upper(?)
             """;
     /**
      * {@code SYSCOLUMNS}, not {@code SYSCOLUMNS2.INTERNAL_FIELD_NAME}, which only exists from 7.3 TR11 / 7.4 TR5
