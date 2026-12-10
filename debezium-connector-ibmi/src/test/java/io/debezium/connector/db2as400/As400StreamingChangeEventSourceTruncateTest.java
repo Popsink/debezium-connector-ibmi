@@ -9,6 +9,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -122,7 +124,8 @@ public class As400StreamingChangeEventSourceTruncateTest {
     private record Streamed(List<Operation> dispatched, List<Exception> failures) {
     }
 
-    private static As400ConnectorConfig config(boolean transactionManagement) {
+    /** @param skippedOperations Debezium's {@code skipped.operations}: {@code "t"} is its default */
+    private static As400ConnectorConfig config(boolean transactionManagement, String skippedOperations) {
         return new As400ConnectorConfig(Configuration.create()
                 .with(CommonConnectorConfig.TOPIC_PREFIX, "server1")
                 .with(As400ConnectorConfig.DATABASE_NAME, DATABASE)
@@ -130,6 +133,7 @@ public class As400StreamingChangeEventSourceTruncateTest {
                 .with(As400ConnectorConfig.TABLE_INCLUDE_LIST, LIBRARY + "." + TABLE)
                 .with(As400ConnectorConfig.TRANSACTION_MGMT_ENABLED, transactionManagement)
                 .with(CommonConnectorConfig.POLL_INTERVAL_MS, 1)
+                .with(CommonConnectorConfig.SKIPPED_OPERATIONS, skippedOperations)
                 .build());
     }
 
@@ -156,7 +160,11 @@ public class As400StreamingChangeEventSourceTruncateTest {
 
     @SuppressWarnings("unchecked")
     private static Streamed stream(boolean transactionManagement, As400JdbcConnection jdbcConnection, Entry... entries) throws Exception {
-        final As400ConnectorConfig config = config(transactionManagement);
+        return stream(config(transactionManagement, "none"), jdbcConnection, entries);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Streamed stream(As400ConnectorConfig config, As400JdbcConnection jdbcConnection, Entry... entries) throws Exception {
         final As400OffsetContext offsetContext = new As400OffsetContext(config,
                 new JournalProcessedPosition(BigInteger.ZERO, new JournalReceiver("RECV001", "RCVLIB"), ENTRY_TIME, true));
         final List<Exception> failures = new ArrayList<>();
@@ -277,6 +285,30 @@ public class As400StreamingChangeEventSourceTruncateTest {
     }
 
     @Test
+    void aSkippedTruncateIsDroppedWithAWarningBeforeAnyMemberCount() throws Exception {
+        final Logger logger = (Logger) LoggerFactory.getLogger(As400StreamingChangeEventSource.class);
+        final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            // a count that fails is retried as a lost connection: a deployment that drops the truncate must never ask for it
+            final As400JdbcConnection jdbcConnection = mock(As400JdbcConnection.class);
+            when(jdbcConnection.memberCount(LIBRARY, TABLE)).thenThrow(new SQLException("SQL0551"));
+
+            final Streamed streamed = stream(config(false, "t"), jdbcConnection, memberCleared(), insert(BigInteger.ZERO));
+
+            assertThat(streamed.dispatched()).containsExactly(Operation.CREATE);
+            assertThat(streamed.failures()).isEmpty();
+            verify(jdbcConnection, never()).memberCount(any(), any());
+            assertThat(logs.list).filteredOn(e -> e.getLevel() == Level.WARN).singleElement()
+                    .satisfies(e -> assertThat(e.getFormattedMessage()).contains(LIBRARY + "." + TABLE, "skipped.operations", "stay at the destination"));
+        }
+        finally {
+            logger.detachAppender(logs);
+        }
+    }
+
+    @Test
     void theTruncateIsKeylessAndCarriesNoRow() throws InterruptedException {
         final Schema optional = SchemaBuilder.struct().optional().build();
         final TableSchema tableSchema = mock(TableSchema.class);
@@ -285,7 +317,7 @@ public class As400StreamingChangeEventSourceTruncateTest {
         final List<Object[]> records = new ArrayList<>();
 
         new As400ChangeRecordEmitter(new As400Partition("server1"), mock(OffsetContext.class), Operation.TRUNCATE, null, null, Clock.SYSTEM,
-                config(false)).emitChangeRecords(tableSchema,
+                config(false, "none")).emitChangeRecords(tableSchema,
                         (partition, schema, operation, key, value, offset, headers) -> records.add(
                                 new Object[]{ operation, key, value }));
 

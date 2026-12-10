@@ -607,10 +607,17 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
     /**
      * A file emptied in one operation journals no row delete (Popsink/data-plane#7024): it becomes a truncate,
      * which Debezium's default {@code skipped.operations} drops. A truncate empties the whole table downstream,
-     * so the clear of one member of a multi-member file is not sent.
+     * so the clear of one member of a multi-member file is not sent. Skipped truncates return before the member
+     * count: its query, retried as a lost connection, must not stall a deployment that drops the event anyway.
      */
     private void truncate(As400Partition partition, As400OffsetContext offsetContext, TableId tableId, EntryHeader eheader, RowAttribution row)
             throws IOException, InterruptedException {
+        if (connectorConfig.getSkippedOperations().contains(Operation.TRUNCATE)) {
+            log.warn("{} was emptied at journal entry {} ({}.{}), but skipped.operations drops truncates: none is sent and the rows "
+                    + "this clear removed stay at the destination", tableId, eheader.getSequenceNumber(), eheader.getJournalCode(),
+                    eheader.getEntryType());
+            return;
+        }
         final int members;
         try {
             members = jdbcConnection.memberCount(eheader.getLibrary(), eheader.getFile());
@@ -631,7 +638,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                     eheader.getSequenceNumber());
             return;
         }
-        log.info("{} emptied at journal entry {} ({}.{}): a truncate, unless skipped.operations drops it", tableId, eheader.getSequenceNumber(), eheader.getJournalCode(),
+        log.info("{} emptied at journal entry {} ({}.{}): sent as a truncate", tableId, eheader.getSequenceNumber(), eheader.getJournalCode(),
                 eheader.getEntryType());
         offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
         dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.TRUNCATE, null, null, row);
