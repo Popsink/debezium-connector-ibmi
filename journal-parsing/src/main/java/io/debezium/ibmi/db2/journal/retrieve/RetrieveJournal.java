@@ -15,7 +15,6 @@ import java.text.SimpleDateFormat;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Date;
-import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -90,6 +89,11 @@ public class RetrieveJournal {
     private MoreData moreData = null;
     /** the last call read its range to the end and that range ended at the journal head */
     private boolean reachedHead;
+    /**
+     * whether the block being read may move the position to the end of its range once the server has nothing
+     * more in it; otherwise the position stays on the last entry returned, see {@link ReceiverPagination#endProven}
+     */
+    private boolean endProven = true;
     private long totalTransferred = 0;
     private AtomicReference<Job> ibmiJob = new AtomicReference<>();
     private final BlockFetcher fetcher;
@@ -136,10 +140,6 @@ public class RetrieveJournal {
         pointerHandles = new PointerHandles(config.pointerHandleThreshold());
         bufferSize = new ReceiveBufferSize(config.journalBufferSize());
         journalReceivers = new ReceiverPagination(journalRetrieval, config.maxServerSideEntries(), config.journalInfo());
-        // the head probe asks for no more than the read, or it needs *OBJEXIST on the journal (issue #5680).
-        // Under transaction management it stays unfiltered: a probe restricted to the captured files would
-        // end the range before the commit entry closing their last transaction
-        journalRetrieval.filterHeadProbe(config.filtering() && !config.transactions() ? config.includeFiles() : List.of());
 
         builder.withJournal(config.journalInfo().journalName(), config.journalInfo().journalLibrary());
     }
@@ -362,6 +362,7 @@ public class RetrieveJournal {
         // here means the next call recalculates the range
         this.moreData = null;
         this.reachedHead = false;
+        this.endProven = true;
 
         // will return data for both first entry and last entry
         // but call fails if start == end
@@ -447,6 +448,7 @@ public class RetrieveJournal {
         this.moreData = null;
         this.outputData = block.outputData();
         this.header = block.header();
+        this.endProven = journalReceivers.endProven(block.range());
         // before the next prefetch is armed, so the read never shares the connection with our own call
         systemTimeZone.refreshIfDue(config.as400());
         // handles belong to this job; if it is not the one that allocated the outstanding ones they
@@ -470,7 +472,16 @@ public class RetrieveJournal {
             this.position.setPosition(header.nextPosition());
         }
         if (!hasData()) {
-            this.position.setPosition(block.end());
+            if (endProven) {
+                this.position.setPosition(block.end());
+            }
+            else {
+                // the rest of the range may still be in the journal cache: stay at its start, and ask again next poll.
+                // The start, not the position: a blank position read from the first receiver is anchored there
+                log.debug("nothing returned up to {} on the attached receiver of a caching journal, staying at {}",
+                        block.range().end(), block.range().start());
+                this.position.setPosition(block.range().start());
+            }
         }
         final MoreData more = moreDataAfter(header, block.range());
         reachedHead = more == null && journalReceivers.endsAtHead(block.range());
@@ -700,7 +711,11 @@ public class RetrieveJournal {
                 return true;
             }
 
-            updateOffsetFromContinuation();
+            if (header.hasFutureDataAvailable() || endProven) {
+                updateOffsetFromContinuation();
+            }
+            // otherwise the position stays on the last entry returned: the server stopped where the journal cache
+            // holds the rest back, if it does, and the next read starts there (issue #103, Popsink/data-plane#6877)
             return false;
         }
     }

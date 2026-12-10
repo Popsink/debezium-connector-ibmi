@@ -20,7 +20,6 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
-import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -42,7 +41,6 @@ import com.ibm.as400.access.QSYSObjectPathName;
 import com.ibm.as400.access.ServiceProgramCall;
 
 import io.debezium.ibmi.db2.journal.data.types.As400TextFactory;
-import io.debezium.ibmi.db2.journal.retrieve.exception.InvalidJournalFilterException;
 import io.debezium.ibmi.db2.journal.retrieve.exception.JournalReceiverNotFoundException;
 import io.debezium.ibmi.db2.journal.retrieve.rnrn0200.DetailedJournalReceiver;
 import io.debezium.ibmi.db2.journal.retrieve.rnrn0200.JournalReceiverInfo;
@@ -74,9 +72,6 @@ public class JournalInfoRetrieval {
      */
     static final Set<String> RECEIVER_NOT_FOUND_MESSAGE_IDS = Set.of("CPF9801", "CPF9810", "CPF9812", "CPF7025");
 
-    /** CPF9802 / CPF2189: not authorized to the object, here the journal or a file of the probe's filter */
-    static final Set<String> NOT_AUTHORIZED_MESSAGE_IDS = Set.of("CPF9802", "CPF2189");
-
     private final As400TextFactory textFactory;
     private final byte[] emptyAs400Text;
     private final AS400Text as400Text8;
@@ -90,29 +85,14 @@ public class JournalInfoRetrieval {
     /** the caching flag as last read from the server: at startup, then with the attached receiver when the head moved */
     private final Map<String, Boolean> isJournalCaching = new ConcurrentHashMap<>();
     private Map<JournalInfo, DelayedDetailedJournalReceiver> delayedCache = new HashMap<>();
-    private final Map<JournalInfo, VerifiedHead> verifiedHeads = new HashMap<>();
     /** the receiver {@link #getCurrentDetailedJournalReceiver} last found attached, and its end then */
     private final Map<JournalInfo, DetailedJournalReceiver> attached = new HashMap<>();
-    /**
-     * caching journals whose last resolved head is a proven head the probe's buffer stopped short of: more is
-     * readable past it, so a read that reaches it has not caught up
-     */
-    private final Set<JournalInfo> headsCutShort = new HashSet<>();
-    /** whether the last {@link #newestRetrievable} stretch filled its buffer with more flushed entries left */
-    boolean lastStretchCutShort; // package-private: set by the stubbed probe in tests
     /**
      * the regime {@link #getDelayedDetailedJournalReceiver} last chose for the journal: a snapshot of
      * {@link #isJournalCaching}, taken once per resolved range, so that a flag read in between (by
      * {@link #getCurrentPosition} for instance) changes nothing until the next range is resolved
      */
     private final Map<String, Boolean> cachingInForce = new HashMap<>();
-    /** caching journals whose head probe the server refused: read on the timer until restart (issue #5680) */
-    private final Set<String> probeRefused = new HashSet<>();
-    /**
-     * the files the head probe is restricted to, the same as the read's: with none, the server requires
-     * {@code *OBJEXIST} on the journal on top of {@code *USE} (QJORJRNE, "Authorities and Locks")
-     */
-    private volatile List<FileFilter> probeFiles = List.of();
     private final long journalCacheDelay;
     private final long additionalJournalDelay;
     private final long pollInterval;
@@ -132,9 +112,10 @@ public class JournalInfoRetrieval {
     }
 
     /**
-     * How far behind live {@link #getDelayedDetailedJournalReceiver} may hold the journal head: the configured
-     * additional delay for a journal that does not cache, plus the cache wait time for one that does, whose
-     * head is proven readable rather than aged (see {@link #verifiedHead}) and can lag live by up to that long.
+     * How far behind live the readable journal may be: the configured additional delay for a journal that does
+     * not cache, plus the cache wait time for one that does, whose entries the server only returns once the
+     * cache has written them out, up to that long after they were deposited (see
+     * {@link #getDelayedDetailedJournalReceiver}).
      */
     public long headDelayMs(JournalInfo journalLib) {
         return additionalJournalDelay + (isCaching(journalLib) ? journalCacheDelay : 0L);
@@ -142,9 +123,11 @@ public class JournalInfoRetrieval {
 
     /**
      * Whether the journal is read as caching: the regime chosen when the current range was resolved, or the
-     * flag read at startup until a range has been.
+     * flag read at startup until a range has been. A range of a caching journal ends at the live head, and only
+     * its part on a detached receiver is known to be readable to its end (see
+     * {@link #getDelayedDetailedJournalReceiver}).
      */
-    private boolean isCaching(JournalInfo journal) {
+    public boolean isCaching(JournalInfo journal) {
         return cachingInForce.getOrDefault(journalKey(journal.journalName(), journal.journalLibrary()), journal.isCaching());
     }
 
@@ -165,8 +148,7 @@ public class JournalInfoRetrieval {
      * attached receiver, at the latest by this poll if the head moved (see
      * {@link #getCurrentDetailedJournalReceiver}), so that a journal switched to {@code JRNCACHE(*YES)} while the connector runs
      * is no longer read on the timer, which loses the cached tail of every range (issue #103). A switch either
-     * way is logged, and what the other regime knew about the head is dropped: the timer starts again from
-     * now, the proven head from nothing, and nothing is read until the new regime has a head.
+     * way is logged, and the timer starts again from now: nothing is read until the timer has a head.
      */
     private boolean cachingRegime(JournalInfo journal) {
         final String key = journalKey(journal.journalName(), journal.journalLibrary());
@@ -174,11 +156,11 @@ public class JournalInfoRetrieval {
         final Boolean previous = cachingInForce.put(key, caching);
         final boolean wasCaching = previous == null ? journal.isCaching() : previous;
         if (caching != wasCaching) {
-            verifiedHeads.remove(journal);
             delayedCache.remove(journal);
             if (caching) {
-                log.warn("journal {}/{} now caches: reading up to the head the server proves readable instead of {}ms "
-                        + "behind live (issue #103)", journal.journalLibrary(), journal.journalName(), additionalJournalDelay);
+                log.warn("journal {}/{} now caches: reading up to the live head and moving only as far as the server "
+                        + "returns, instead of {}ms behind live (issue #103)", journal.journalLibrary(), journal.journalName(),
+                        additionalJournalDelay);
             }
             else {
                 log.warn("journal {}/{} no longer caches: reading its head {}ms behind live", journal.journalLibrary(),
@@ -186,14 +168,6 @@ public class JournalInfoRetrieval {
             }
         }
         return caching;
-    }
-
-    /**
-     * Restricts the head probe of a caching journal to the files the read is restricted to, so that it needs
-     * no authority the read does not. Empty when the read is not filtered on the server.
-     */
-    public void filterHeadProbe(List<FileFilter> files) {
-        probeFiles = files == null ? List.of() : List.copyOf(files);
     }
 
     public JournalPosition getCurrentPosition(AS400 as400, JournalInfo journalLib) throws Exception {
@@ -227,337 +201,32 @@ public class JournalInfoRetrieval {
     }
 
     /**
-     * The head of the journal that it is safe to read up to.
+     * The head of the journal to resolve the next range against.
      *
      * <p>On a caching journal the receiver reports entries as soon as they are deposited, but
-     * {@code QjoRetrieveJournalEntries} only returns them once the cache has been written to disk, up to the
-     * system's cache wait time later, and answers "no entries" in between (issue #104). The head is therefore
-     * not aged by a timer but proven: see {@link #verifiedHead}. The cache wait time and
-     * {@code journal.additional.delay} are not applied to it.</p>
+     * {@code QjoRetrieveJournalEntries} only returns them once the cache has written them out, up to the system's
+     * cache wait time later, and answers "no entries", or a short block of those written out so far, in between
+     * (issues #103, #104). The head is the live one, with no delay: the read itself proves how far the journal is
+     * readable. Entries leave the cache in sequence order, so every entry below the newest one returned is
+     * readable and was returned if the read asked for it, and the read moves only that far on the receiver still
+     * attached (see {@code RetrieveJournal}). A receiver change writes the cache out (shown on PUB400,
+     * Popsink/data-plane#6400), so a range on a detached receiver is read to its end. The cache wait time and
+     * {@code journal.additional.delay} are not applied (Popsink/data-plane#6877).</p>
      *
      * <p>A journal that does not cache has nothing to wait for; the configured additional delay is still
-     * honoured for it as before. Neither does a caching journal whose probe the server refused: it falls
-     * back to the cache wait plus the additional delay, the timer of before issue #104, rather than
-     * failing every poll (issue #5680).</p>
+     * honoured for it as before.</p>
      */
     public Optional<DetailedJournalReceiver> getDelayedDetailedJournalReceiver(AS400 as400, JournalInfo journalLib)
             throws Exception {
-        headsCutShort.remove(journalLib);
-        DetailedJournalReceiver dr = getCurrentDetailedJournalReceiver(as400, journalLib);
-        final String key = journalKey(journalLib.journalName(), journalLib.journalLibrary());
-        if (cachingRegime(journalLib) && !probeRefused.contains(key)) {
-            try {
-                return verifiedHead(as400, journalLib, dr);
-            }
-            catch (HeadProbeRefusedException e) {
-                probeRefused.add(key);
-                verifiedHeads.remove(journalLib);
-                log.warn("journal {}/{} caches but the server refused to prove its head: {}. Without a file filter the "
-                        + "probe needs *OBJEXIST on the journal on top of *USE. Reading its head {}ms behind live instead "
-                        + "(cache wait + {}ms journal.additional.delay), which can miss the cached tail of a range (issue "
-                        + "#103); grant the authority and restart to read up to the proven head", journalLib.journalLibrary(),
-                        journalLib.journalName(), e.getMessage(), headDelayMs(journalLib), additionalJournalDelay);
-            }
-        }
-        long totalDelay = headDelayMs(journalLib);
-        if (totalDelay > 0) {
-            if (!delayedCache.containsKey(journalLib)) {
-                DelayedDetailedJournalReceiver ddr = new DelayedDetailedJournalReceiver(totalDelay, pollInterval);
-                delayedCache.put(journalLib, ddr);
-            }
-            DelayedDetailedJournalReceiver cached = delayedCache.get(journalLib);
-            cached.addDetailedReceiver(dr);
-            return Optional.ofNullable(cached.getDelayedReceiver());
-        }
-        else {
+        final DetailedJournalReceiver dr = getCurrentDetailedJournalReceiver(as400, journalLib);
+        // the regime first: a switch changes the delay
+        if (cachingRegime(journalLib) || headDelayMs(journalLib) <= 0) {
             return Optional.of(dr);
         }
-    }
-
-    /**
-     * What the server has proven readable for one caching journal, and where the search for more starts
-     * while nothing on the current receiver is proven yet (the head first seen on it).
-     */
-    static final class VerifiedHead {
-        DetailedJournalReceiver proven;
-        DetailedJournalReceiver anchor;
-        /** when {@link #proven} last moved, or was last at live */
-        long provenSinceMs;
-        /** whether the current stall of the proven head has been reported */
-        boolean stallReported;
-
-        VerifiedHead(long nowMs) {
-            provenSinceMs = nowMs;
-        }
-    }
-
-    /** stands in for the wall clock in tests */
-    LongSupplier clockMs = System::currentTimeMillis;
-
-    /**
-     * Receiver variable of the stretch retrieve in {@link #newestRetrievable}, in bytes. It returns the
-     * flushed entries themselves, so this bounds how far the proven head can move per call. The cache is
-     * written out a whole buffer at a time (850 entries of a small row on PUB400, 285 KB in this format,
-     * every 9-13 s at 100 rows/s), so a call that takes one flush whole keeps the head one poll behind the
-     * flush; a block cut short still ends on a readable entry and the rest comes with the next poll.
-     * Allocated per call, and only when the head has moved past what is proven.
-     */
-    static final int RANGE_PROBE_BUFFER = 1024 * 1024;
-
-    /**
-     * The newest head the server has proven it can read, for a caching journal.
-     *
-     * <p>Entries are written from the cache to the receiver in sequence order, so if an entry is
-     * retrievable every entry below it is too, and a range ending there can be trusted when the server
-     * says it is exhausted. The server is asked for the whole stretch from the proven head to live,
-     * filtered as the read is: it returns the entries flushed so far and stops at the cache, and the last
-     * entry it returns is the newest readable one. A stretch where no captured file has an entry proves
-     * nothing, and there is nothing in it to read either (issue #5680). No entry is guessed at and probed on its own: the cache is
-     * flushed a whole buffer at a time, and the newest entry deposited is held back until the journal has
-     * been idle for a while (~23 s on PUB400), so while anything is being written the live head is
-     * almost never readable and no fixed point below it can be trusted either. When nothing has flushed
-     * since the previous poll the proven head is kept, and the range simply does not grow until the cache
-     * is flushed. One call per poll, none when the head has not moved past what is already proven.</p>
-     *
-     * <p>See also {@link #proveDetached} and {@link #reportStall}.</p>
-     *
-     * @return the head to resolve the range against, empty until a first head has been proven
-     */
-    Optional<DetailedJournalReceiver> verifiedHead(AS400 as400, JournalInfo journal, DetailedJournalReceiver live)
-            throws Exception {
-        final VerifiedHead state = verifiedHeads.computeIfAbsent(journal, j -> new VerifiedHead(clockMs.getAsLong()));
-        if (isProvenUpTo(state.proven, live)) {
-            // at live: nothing is held back, so no stall either
-            state.provenSinceMs = clockMs.getAsLong();
-            return Optional.of(state.proven);
-        }
-        if (state.anchor == null || !state.anchor.isSameReceiver(live)) {
-            // first poll or a new receiver attached: set only once the detached ones are proven, so that a failure
-            // to read the receiver list is tried again with the next poll
-            proveDetached(as400, journal, state, live);
-            state.anchor = live;
-        }
-        final BigInteger from = (state.proven != null && state.proven.isSameReceiver(live))
-                ? state.proven.end().add(BigInteger.ONE)
-                : state.anchor.end();
-        final Optional<BigInteger> newest = newestRetrievable(as400, journal, live.info().receiver(), from, live.end());
-        if (newest.isPresent()) {
-            if (newest.get().compareTo(live.end()) < 0) {
-                log.debug("journal head {} is still in the cache, reading up to {}, the newest entry flushed", live.end(),
-                        newest.get());
-            }
-            advanceProven(journal, state, live.withEnd(newest.get()));
-            if (lastStretchCutShort) {
-                headsCutShort.add(journal);
-            }
-            return Optional.of(state.proven);
-        }
-        reportStall(journal, state, live);
-        if (state.proven == null) {
-            log.debug("journal head {} is still in the cache and nothing below it has been proven readable yet", live.end());
-            return Optional.empty();
-        }
-        log.debug("journal head {} is still in the cache, reading up to the proven head {}", live.end(), state.proven.end());
-        return Optional.of(state.proven);
-    }
-
-    /**
-     * Proves every receiver detached before {@code live}'s: the proven head moves to the end of the newest of them
-     * that holds entries, unless it is already there. Changing the receiver writes the journal cache out, so all
-     * of a detached receiver is readable (shown on PUB400, Popsink/data-plane#6400), whether or not a captured
-     * file has an entry in it. The filtered probe cannot show it: while the captured files are quiet it finds
-     * nothing, and the position would stay pinned on a detached receiver, exposed to the receiver cleanup,
-     * until one of them is written again.
-     */
-    private void proveDetached(AS400 as400, JournalInfo journal, VerifiedHead state, DetailedJournalReceiver live)
-            throws Exception {
-        final List<DetailedJournalReceiver> receivers = getReceivers(as400, journal);
-        for (int i = DetailedJournalReceiver.indexOf(receivers, live.info().receiver()) - 1; i >= 0; i--) {
-            final DetailedJournalReceiver detached = receivers.get(i);
-            if (detached.hasEntries()) {
-                if (!isProvenUpTo(state.proven, detached)) {
-                    advanceProven(journal, state, detached);
-                }
-                return;
-            }
-        }
-    }
-
-    private void advanceProven(JournalInfo journal, VerifiedHead state, DetailedJournalReceiver head) {
-        state.proven = head;
-        state.provenSinceMs = clockMs.getAsLong();
-        if (state.stallReported) {
-            state.stallReported = false;
-            log.info("journal {}/{}: the proven head moves again, now {}", journal.journalLibrary(), journal.journalName(),
-                    JournalPosition.endPosition(head));
-        }
-    }
-
-    /**
-     * Reports, once, a proven head that has not moved for longer than the cache wait time while the live head
-     * moved past it. By then whatever was deposited before has been written out, so it is not the cache holding
-     * entries back: none of the captured files has an entry past the proven head, and the position stays there
-     * until one does or the receiver changes (Popsink/data-plane#6400).
-     */
-    private void reportStall(JournalInfo journal, VerifiedHead state, DetailedJournalReceiver live) {
-        final long stalledMs = clockMs.getAsLong() - state.provenSinceMs;
-        if (state.stallReported || stalledMs < journalCacheDelay) {
-            return;
-        }
-        state.stallReported = true;
-        log.info("journal {}/{}: the proven head {} has not moved for {}ms while the live head moved on to {}: no captured "
-                + "file has an entry past it (Popsink/data-plane#6400)", journal.journalLibrary(), journal.journalName(),
-                state.proven == null ? "(none yet)" : JournalPosition.endPosition(state.proven), stalledMs,
-                JournalPosition.endPosition(live));
-    }
-
-    /**
-     * The head proven readable on a journal read up to its proven head (a caching one whose probe the server
-     * accepts); empty on the timer, or before a first head has been proven.
-     */
-    public Optional<JournalPosition> provenHead(JournalInfo journal) {
-        return Optional.ofNullable(verifiedHeads.get(journal)).map(s -> s.proven).map(JournalPosition::endPosition);
-    }
-
-    /**
-     * Whether the head {@link #getDelayedDetailedJournalReceiver} last resolved for the journal was cut short by
-     * the probe's buffer ({@link #RANGE_PROBE_BUFFER}) rather than stopped by the cache: entries past it are
-     * already readable, so a read that reaches it has not caught up and the next one should follow at once.
-     */
-    public boolean headCutShort(JournalInfo journal) {
-        return headsCutShort.contains(journal);
-    }
-
-    private static boolean isProvenUpTo(DetailedJournalReceiver proven, DetailedJournalReceiver head) {
-        return proven != null && proven.isSameReceiver(head) && proven.end().compareTo(head.end()) >= 0;
-    }
-
-    /**
-     * The newest entry in {@code [from, to]} the server can retrieve now: one {@code QjoRetrieveJournalEntries}
-     * call over the range, filtered as the read is ({@link #filterHeadProbe}), which returns the entries already flushed from
-     * the journal cache and stops at the first that is not, so the last entry returned is the answer. Empty
-     * when none of the range has flushed yet. A block cut short by {@link #RANGE_PROBE_BUFFER} still ends on
-     * a readable entry; it is just not the newest.
-     */
-    Optional<BigInteger> newestRetrievable(AS400 as400, JournalInfo journal, JournalReceiver receiver, BigInteger from,
-                                           BigInteger to)
-            throws Exception {
-        lastStretchCutShort = false;
-        final Optional<byte[]> data = retrieveStretch(as400, journal, receiver, from, to, RANGE_PROBE_BUFFER);
-        if (data.isEmpty()) {
-            return Optional.empty();
-        }
-        // RJNE0100: offset to the first entry header at 4, entries retrieved at 8; each entry header holds the
-        // displacement to the next at 0 and, after four displacements, the sequence number as 20 characters
-        // at 16 (RJNE0200 has six displacements and its sequence number at 24: the two formats differ here)
-        final byte[] block = data.get();
-        final int entries = decodeInt(block, 8);
-        int offset = decodeInt(block, 4);
-        if (entries == 0 || offset <= 0) {
-            return Optional.empty();
-        }
-        for (int i = 1; i < entries; i++) {
-            offset += decodeInt(block, offset);
-        }
-        // continuation indicator at 12, as in RJNE0200: set only when the buffer filled up, not when the
-        // server stopped at the cache (issue #103)
-        lastStretchCutShort = "1".equals(as400Text1.toObject(block, 12));
-        return Optional.of(decodeBigIntFromString(block, offset + 16));
-    }
-
-    /**
-     * One {@code QjoRetrieveJournalEntries} call over {@code [from, to]} of {@code receiver}, in the
-     * {@code RJNE0100} format so that an entry with lob data allocates no pointer handle in the host job.
-     * Only the files of {@link #filterHeadProbe} are asked for: entries leave the cache in sequence order, so
-     * a retrievable entry of any file still proves every entry below it.
-     */
-    private Optional<byte[]> retrieveStretch(AS400 as400, JournalInfo journal, JournalReceiver receiver, BigInteger from,
-                                             BigInteger to, int bufferLength)
-            throws Exception {
-        final RetrievalCriteria criteria = probeCriteria(receiver, from, to);
-        final String journalName = padRight(journal.journalName(), 10) + padRight(journal.journalLibrary(), 10);
-        final ProgramParameter[] parameters = new ProgramParameter[]{
-                new ProgramParameter(ProgramParameter.PASS_BY_REFERENCE, bufferLength),
-                new ProgramParameter(ProgramParameter.PASS_BY_REFERENCE, as400Bin4.toBytes(bufferLength)),
-                new ProgramParameter(ProgramParameter.PASS_BY_REFERENCE, as400Text20.toBytes(journalName)),
-                new ProgramParameter(ProgramParameter.PASS_BY_REFERENCE, as400Text8.toBytes("RJNE0100")),
-                new ProgramParameter(ProgramParameter.PASS_BY_REFERENCE,
-                        new AS400Structure(criteria.getStructure()).toBytes(criteria.getObject())),
-                new ProgramParameter(ProgramParameter.PASS_BY_REFERENCE, as400Bin4.toBytes(0)) };
-        final ServiceProgramCall spc = new ServiceProgramCall(as400);
-        spc.getServerJob().setLoggingLevel(0);
-        spc.setProgram(JOURNAL_SERVICE_LIB, parameters);
-        spc.setProcedureName("QjoRetrieveJournalEntries");
-        spc.setAlignOn16Bytes(true);
-        spc.setReturnValueFormat(ServiceProgramCall.RETURN_INTEGER);
-        if (spc.run()) {
-            return Optional.of(parameters[0].getOutputData());
-        }
-        final AS400Message[] messages = spc.getMessageList();
-        switch (classifyProbeFailure(messages)) {
-            case NOTHING_PROVEN:
-                log.debug("entries {}-{} of {} are not retrievable yet: {}", from, to, receiver, messagesText(messages));
-                return Optional.empty();
-            case NOT_AUTHORIZED:
-                throw new HeadProbeRefusedException(messagesText(messages));
-            case FILTER_INVALID:
-                throw new InvalidJournalFilterException(String.format("head probe of %s: object not found or not journaled: %s",
-                        receiver, messagesText(messages)));
-            default:
-                throw classifyServiceProgramFailure(JOURNAL_SERVICE_LIB, "QjoRetrieveJournalEntries", messages);
-        }
-    }
-
-    /** The probe's criteria: one receiver, {@code [from, to]}, and the files of {@link #filterHeadProbe} if any. */
-    RetrievalCriteria probeCriteria(JournalReceiver receiver, BigInteger from, BigInteger to) {
-        final RetrievalCriteria criteria = new RetrievalCriteria(textFactory);
-        criteria.reset();
-        criteria.withReceiverRange(receiver.name(), receiver.library(), receiver.name(), receiver.library());
-        criteria.withFromEnt(from);
-        criteria.withEnd(to);
-        if (!probeFiles.isEmpty()) {
-            criteria.withFILE(probeFiles);
-        }
-        return criteria;
-    }
-
-    enum ProbeFailure {
-        NOTHING_PROVEN,
-        NOT_AUTHORIZED,
-        FILTER_INVALID,
-        OTHER
-    }
-
-    /**
-     * Reads a refused probe. Nothing proven: "no entries" (CPF7062), the range is still in the journal cache;
-     * a sequence the receiver does not hold (CPF7053), left to the receiver-chain checks to explain. A filtered
-     * file not journaled (CPF7060) is fatal, as it is to the read: read as "nothing proven" it would stall the
-     * source silently. Not authorized: CPF9802 / CPF2189.
-     */
-    static ProbeFailure classifyProbeFailure(AS400Message[] messages) {
-        boolean notAuthorized = false;
-        for (final AS400Message message : messages) {
-            final String id = message.getID() == null ? "" : message.getID().toUpperCase();
-            if ("CPF7062".equals(id) || "CPF7053".equals(id)) {
-                return ProbeFailure.NOTHING_PROVEN;
-            }
-            if ("CPF7060".equals(id)) {
-                return ProbeFailure.FILTER_INVALID;
-            }
-            notAuthorized |= NOT_AUTHORIZED_MESSAGE_IDS.contains(id);
-        }
-        return notAuthorized ? ProbeFailure.NOT_AUTHORIZED : ProbeFailure.OTHER;
-    }
-
-    private static String messagesText(AS400Message[] messages) {
-        return Arrays.stream(messages).map(m -> m.getID() + " " + m.getText()).collect(Collectors.joining("; "));
-    }
-
-    /** The server refused the head probe for lack of authority: the journal falls back to the timer. */
-    static final class HeadProbeRefusedException extends Exception {
-        HeadProbeRefusedException(String message) {
-            super(message);
-        }
+        final DelayedDetailedJournalReceiver delayed = delayedCache.computeIfAbsent(journalLib,
+                j -> new DelayedDetailedJournalReceiver(headDelayMs(j), pollInterval));
+        delayed.addDetailedReceiver(dr);
+        return Optional.ofNullable(delayed.getDelayedReceiver());
     }
 
     public static long getJournalCacheDurationInMilliseconds(Connect<Connection, SQLException> jdbcConnection) {

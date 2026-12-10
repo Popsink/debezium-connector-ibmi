@@ -28,7 +28,7 @@ class As400RpcConnectionRegimeTest {
         final String line = As400RpcConnection.describeRegime(new JournalInfo("QSQJRN", "LIB", true), 25_000, 0, 25_000,
                 "receivers=424, retention=64.7h");
 
-        assertThat(line).isEqualTo("Journal LIB/QSQJRN: caching=true, head=proven by probe (timer if the probe is refused), "
+        assertThat(line).isEqualTo("Journal LIB/QSQJRN: caching=true, head=proven by the read, "
                 + "cacheWait=25000ms, additionalDelay=0ms, effectiveHeadDelay=25000ms, receivers=424, retention=64.7h");
     }
 

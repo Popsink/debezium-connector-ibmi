@@ -87,8 +87,8 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
             journalInfo = resolved.journalInfo();
 
             if (journalInfo.isCaching()) {
-                log.info("journal {} caches: reading up to the head the server proves readable (the {}ms cache wait "
-                        + "and {}ms {} are not applied), poll interval {}ms",
+                log.info("journal {} caches: reading up to the live head and moving only as far as the server returns (the "
+                        + "{}ms cache wait and {}ms {} are not applied), poll interval {}ms",
                         journalInfo, cacheWait, config.cacheAdditionalDelay(),
                         As400ConnectorConfig.JOURNAL_CACHE_ADDITIONAL_DELAY.name(), config.getPollInterval().toMillis());
             }
@@ -125,15 +125,15 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
      * the retained chain holds - the inputs to "is it exposed to #79" and "what would a recovery cost", which
      * used to be readable only from the receiver list dumped by a failure.
      *
-     * <p>A caching journal is read up to the head a probe proves readable, which lags live by up to the cache
-     * wait; if the probe is refused it falls back to the timer, {@code effectiveHeadDelay} behind live. A
-     * journal that does not cache is read on the timer, {@code journal.additional.delay} behind live.</p>
+     * <p>A caching journal is read up to the live head, and the position moves only as far as the server returns,
+     * which lags live by up to the cache wait. A journal that does not cache is read on the timer,
+     * {@code journal.additional.delay} behind live.</p>
      */
     static String describeRegime(JournalInfo journal, long cacheWaitMs, long additionalDelayMs, long effectiveHeadDelayMs,
                                  String chain) {
         return String.format("Journal %s/%s: caching=%s, head=%s, cacheWait=%dms, additionalDelay=%dms, effectiveHeadDelay=%dms, %s",
                 journal.journalLibrary(), journal.journalName(), journal.isCaching(),
-                journal.isCaching() ? "proven by probe (timer if the probe is refused)" : "timer", cacheWaitMs, additionalDelayMs,
+                journal.isCaching() ? "proven by the read" : "timer", cacheWaitMs, additionalDelayMs,
                 effectiveHeadDelayMs, chain);
     }
 
@@ -574,13 +574,12 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
             final long smallCallStarted = System.nanoTime();
             final JournalPosition currentReceiver = getCurrentPosition();
             final long smallCallMs = (System.nanoTime() - smallCallStarted) / 1_000_000;
-            // on a caching journal, what can be read is up to the proven head, not live (Popsink/data-plane#6400),
-            // unless the probe's buffer cut it short: then more is readable and the lag to live is the backlog
-            final Optional<JournalPosition> provenHead = journalInfoRetrieval.provenHead(journalInfo);
-            final JournalPosition readableHead = journalInfoRetrieval.headCutShort(journalInfo) ? currentReceiver
-                    : provenHead.orElse(currentReceiver);
-            final BigInteger behind = behind(position, readableHead,
-                    () -> journalInfoRetrieval.getReceivers(connection(), journalInfo));
+            // on a caching journal a read that reached the head read all that is readable: what lies between the
+            // position and live is still in the journal cache or belongs to no captured file (Popsink/data-plane#6400,
+            // #6877), and the lag to live is not a backlog
+            final boolean atReadableHead = journalInfoRetrieval.isCaching(journalInfo) && retrieveJournal.reachedHead();
+            final BigInteger behind = atReadableHead ? BigInteger.ZERO
+                    : behind(position, currentReceiver, () -> journalInfoRetrieval.getReceivers(connection(), journalInfo));
             streamingMetrics.setJournalOffset(currentReceiver.getOffset());
             streamingMetrics.setJournalBehind(behind);
             streamingMetrics.setLastProcessedMs(position.getTimeOfLastProcessed().toEpochMilli());
@@ -591,9 +590,9 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
                     position.isOffsetSet() ? position.getOffset() : null, behind, bufferFull);
             final FirstHeader header = retrieveJournal.getFirstHeader();
             log.info("Current position diagnostics last call {}, header {}, behind {}, parked on receiver {} at offset {}, "
-                    + "current receiver {}, proven head {}, next buffer {} bytes, last block rpc {}ms waited {}ms consumed {}ms, "
+                    + "current receiver {}, at readable head {}, next buffer {} bytes, last block rpc {}ms waited {}ms consumed {}ms, "
                     + "small call {}ms, {}, lag growth samples {}, {}", state, header, behind, position.getReceiver(),
-                    position.getOffset(), currentReceiver, provenHead.map(Object::toString).orElse("n/a"), retrieveJournal.bufferSize(), retrieveJournal.lastRpcMs(),
+                    position.getOffset(), currentReceiver, atReadableHead, retrieveJournal.bufferSize(), retrieveJournal.lastRpcMs(),
                     retrieveJournal.lastWaitMs(), lastConsumedMs,
                     smallCallMs, describeLink(header == null ? 0 : header.totalBytes(), retrieveJournal.lastRpcMs(), smallCallMs),
                     growthSamples, rates);
@@ -607,9 +606,9 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
     }
 
     /**
-     * Entries between the position and the head it can be read up to: the proven head on a caching journal, live
-     * otherwise. Across receivers they are counted along the chain, read only then, as sequence numbers do not
-     * compare from one receiver to the next; zero when that cannot be told (Popsink/data-plane#6400).
+     * Entries between the position and the live head. Across receivers they are counted along the chain, read
+     * only then, as sequence numbers do not compare from one receiver to the next; zero when that cannot be told
+     * (Popsink/data-plane#6400).
      */
     static BigInteger behind(JournalProcessedPosition position, JournalPosition head,
                              Callable<List<DetailedJournalReceiver>> chain) {
