@@ -60,7 +60,6 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
     private JournalInfo journalInfo;
     private RetrieveJournal retrieveJournal;
     private AS400 as400;
-    private static SocketProperties socketProperties = new SocketProperties();
     private final LogLimmiting periodic = new LogLimmiting(5 * 60 * 1000l);
     private final CatchUpTrend catchUpTrend = new CatchUpTrend();
     private final JournalRates journalRates = new JournalRates();
@@ -112,7 +111,16 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
                     .withIncludeFiles(resolved.includes()).withDumpFolder(config.diagnosticsFolder())
                     .withPointerHandleThreshold(config.getPointerHandleThreshold())
                     .withPrefetch(config.isJournalPrefetchEnabled())
+                    .withReadConnections(config.getJournalReadConnectionsMax(), this::openConnection)
+                    .withInitialReadConnections(config.getJournalReadConnectionsInitial())
+                    .withCatchUpBacklogBuffers(config.getJournalReadConnectionsBacklogBuffers())
                     .build();
+            if (config.getJournalReadConnectionsMax() > 1) {
+                log.info("a catch-up reads the journal on up to {} connections, one more per {} buffers left, {} opened at start{}",
+                        config.getJournalReadConnectionsMax(), config.getJournalReadConnectionsBacklogBuffers(),
+                        Math.min(config.getJournalReadConnectionsInitial(), config.getJournalReadConnectionsMax()),
+                        config.isJournalPrefetchEnabled() ? "" : ", but journal.prefetch is off: every read stays on the main one");
+            }
             retrieveJournal = new RetrieveJournal(rconfig, journalInfoRetrieval);
         }
         catch (final IOException e) {
@@ -180,15 +188,33 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
 
     @Override
     public void close() {
+        disconnect(true);
+    }
+
+    /**
+     * @param stopping the task is stopping: the journal read connections past the main one are closed even when the
+     *                 main one was already given up, as after {@link #freePointerHandlesIfDue()}; otherwise nothing
+     *                 would close them
+     */
+    private void disconnect(boolean stopping) {
         closeRequested = true;
         if (as400 != null) {
             log.info("Disconnecting");
-            if (retrieveJournal != null) {
-                // only meaningful while a retrieve is in flight; between polls there is nothing to cancel
-                retrieveJournal.cancelJob();
-            }
+        }
+        if (retrieveJournal != null && cancelsOnDisconnect(as400 != null, stopping)) {
+            // cancels the retrieves in flight, if any, and closes the other read connections
+            retrieveJournal.cancelJob();
         }
         dropConnection();
+    }
+
+    /**
+     * Whether giving up the main connection cancels the journal retrieves and closes the other read connections: when
+     * the task stops, always; on a reconnect, only when there was a connection, as after
+     * {@link #freePointerHandlesIfDue()} nothing runs and the other connections are still of use.
+     */
+    static boolean cancelsOnDisconnect(boolean connected, boolean stopping) {
+        return connected || stopping;
     }
 
     /**
@@ -356,28 +382,35 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
         lastUsedNanos = now;
         if (needsNewConnection(as400, idleMs)) {
             log.info("create new as400 connection");
-            try {
-                // need to both create a new object and connect
-                close();
-                if (isSecure) {
-                    this.as400 = new SecureAS400(config.getHostname(), config.getUser(),
-                            config.getPassword().toCharArray());
-                }
-                else {
-                    this.as400 = new AS400(config.getHostname(), config.getUser(), config.getPassword().toCharArray());
-                }
-                socketProperties.setSoTimeout(config.getSocketTimeout());
-                as400.setSocketProperties(socketProperties);
-                as400.connectService(AS400.COMMAND);
-                closeRequested = false;
-            }
-            catch (final Exception e) {
-                // thrown to the caller, which reports it: logging every attempt here drowned the reports
-                log.debug("Failed to reconnect", e);
-                throw new IOException("Failed to reconnect", e);
-            }
+            // need to both create a new object and connect
+            disconnect(false);
+            this.as400 = openConnection();
+            closeRequested = false;
         }
         return as400;
+    }
+
+    /**
+     * A new connection, signed on to the command server: a new object, so a host server job of its own. Also opens
+     * the connections past the main one that a catch-up reads the journal on, see
+     * {@link As400ConnectorConfig#JOURNAL_READ_CONNECTIONS_MAX}; safe from any thread.
+     */
+    AS400 openConnection() throws IOException {
+        try {
+            final AS400 opened = isSecure
+                    ? new SecureAS400(config.getHostname(), config.getUser(), config.getPassword().toCharArray())
+                    : new AS400(config.getHostname(), config.getUser(), config.getPassword().toCharArray());
+            final SocketProperties properties = new SocketProperties();
+            properties.setSoTimeout(config.getSocketTimeout());
+            opened.setSocketProperties(properties);
+            opened.connectService(AS400.COMMAND);
+            return opened;
+        }
+        catch (final Exception e) {
+            // thrown to the caller, which reports it: logging every attempt here drowned the reports
+            log.debug("Failed to reconnect", e);
+            throw new IOException("Failed to reconnect", e);
+        }
     }
 
     /** Whether the last {@link #getJournalEntries} read up to the journal head, see {@link RetrieveJournal#reachedHead()}. */
@@ -591,9 +624,9 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
             final FirstHeader header = retrieveJournal.getFirstHeader();
             log.info("Current position diagnostics last call {}, header {}, behind {}, parked on receiver {} at offset {}, "
                     + "current receiver {}, at readable head {}, next buffer {} bytes, last block rpc {}ms waited {}ms consumed {}ms, "
-                    + "small call {}ms, {}, lag growth samples {}, {}", state, header, behind, position.getReceiver(),
+                    + "extra read connections {}, small call {}ms, {}, lag growth samples {}, {}", state, header, behind, position.getReceiver(),
                     position.getOffset(), currentReceiver, atReadableHead, retrieveJournal.bufferSize(), retrieveJournal.lastRpcMs(),
-                    retrieveJournal.lastWaitMs(), lastConsumedMs,
+                    retrieveJournal.lastWaitMs(), lastConsumedMs, retrieveJournal.extraConnectionsOpen(),
                     smallCallMs, describeLink(header == null ? 0 : header.totalBytes(), retrieveJournal.lastRpcMs(), smallCallMs),
                     growthSamples, rates);
             if (growthSamples >= CatchUpTrend.WARN_AFTER) {

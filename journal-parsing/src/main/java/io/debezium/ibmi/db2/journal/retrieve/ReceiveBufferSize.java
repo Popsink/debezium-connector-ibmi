@@ -44,6 +44,11 @@ final class ReceiveBufferSize {
         return current;
     }
 
+    /** {@code buffer.size}: what a call for a sub-range of a catch-up asks for, see {@link RetrieveJournal} */
+    int ceiling() {
+        return ceiling;
+    }
+
     /** Sizes the next call from what the last one brought back. */
     void after(FirstHeader header) {
         if (header.hasFutureDataAvailable()) {
