@@ -117,6 +117,20 @@ class As400RpcConnectionReconnectTest {
                 .satisfies(e -> assertThat(e.getSuppressed()).containsExactly(reset));
     }
 
+    @Test
+    void stoppingClosesTheOtherReadConnectionsEvenWithoutAMainOne() {
+        assertThat(As400RpcConnection.cancelsOnDisconnect(false, true))
+                .as("after the main connection was given up to free pointer handles, nothing else would close them").isTrue();
+        assertThat(As400RpcConnection.cancelsOnDisconnect(true, true)).isTrue();
+    }
+
+    @Test
+    void aReconnectCancelsOnlyWhenThereWasAConnection() {
+        assertThat(As400RpcConnection.cancelsOnDisconnect(true, false)).isTrue();
+        assertThat(As400RpcConnection.cancelsOnDisconnect(false, false))
+                .as("rebuilding the main connection given up between polls: the other connections are still of use").isFalse();
+    }
+
     /** close() ends the host job of the read in flight when the task stops: reading again would fight it */
     @Test
     void aDropWhileStoppingIsNotRetried() {

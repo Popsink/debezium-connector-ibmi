@@ -51,7 +51,7 @@ class RetrieveJournalObjectLockedTest {
     private Exception failure(ServiceProgramCall spc) {
         final JournalProcessedPosition position = new JournalProcessedPosition(BigInteger.ONE, RECEIVER, Instant.EPOCH, true);
         return assertThrows(Exception.class, () -> retrieveJournal.reThrowIfFatal(position, spc, position,
-                new PositionRange(false, position, new JournalPosition(BigInteger.TEN, RECEIVER)), "job"));
+                new PositionRange(false, position, new JournalPosition(BigInteger.TEN, RECEIVER)), "job", null));
     }
 
     @Test

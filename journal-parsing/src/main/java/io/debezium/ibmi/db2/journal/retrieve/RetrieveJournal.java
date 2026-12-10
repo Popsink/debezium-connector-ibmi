@@ -9,17 +9,26 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.PrintWriter;
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
@@ -27,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import com.ibm.as400.access.AS400;
 import com.ibm.as400.access.AS400Message;
+import com.ibm.as400.access.BinaryConverter;
 import com.ibm.as400.access.Job;
 import com.ibm.as400.access.MessageFile;
 import com.ibm.as400.access.ProgramParameter;
@@ -55,7 +65,19 @@ import io.debezium.ibmi.db2.journal.retrieve.rjne0200.OffsetStatus;
  * <p>
  * When a call comes back with the buffer full the server has said where the rest starts, so the call
  * for the next block is issued on a background thread while the caller walks this one. A block is only
- * installed on the caller's thread and at most one call is ever in flight.
+ * installed on the caller's thread, in sequence order.
+ * </p>
+ *
+ * <p>
+ * With more than one read connection (Popsink/data-plane#6878) the rest of a range that filled the buffer is cut
+ * into consecutive sub-ranges by sequence number, and a call for each runs on a connection of its own, up to one per
+ * connection, so that a catch-up reads over several host jobs at once. The blocks are still installed one after the
+ * other, each starting where the one before it ended, so the position, and the offset committed from it, only ever
+ * covers what has been read. A sub-range that fills the buffer has its rest read before the sub-ranges after it.
+ * A range is only cut where its end is proven: on a caching journal not on the receiver the head was resolved on.
+ * It is only cut while at least {@code journal.read.connections.backlog.buffers} buffers are left in it, and read
+ * on one more connection for each further such stretch; below that, one call reads the rest, as with one connection.
+ * A source at the journal head never fills the buffer and reads on one connection.
  * </p>
  */
 public class RetrieveJournal {
@@ -77,7 +99,7 @@ public class RetrieveJournal {
     private final SystemTimeZone systemTimeZone;
     private final SimpleDateFormat dateFormatter = new SimpleDateFormat("yyMMdd-hhmm");
     private final ReceiverPagination journalReceivers;
-    private final ParameterListBuilder builder;
+    /** the main connection's pointer handles */
     private final PointerHandles pointerHandles;
 
     RetrieveConfig config;
@@ -95,14 +117,32 @@ public class RetrieveJournal {
      */
     private boolean endProven = true;
     private long totalTransferred = 0;
-    private AtomicReference<Job> ibmiJob = new AtomicReference<>();
+    /**
+     * set by {@link #cancelJob()}, guarded by {@link #prefetches}: no call is handed out until the next poll, so none
+     * opens a connection after the cancel that nothing would close
+     */
+    private boolean cancelled;
+    /** the calls running, so that their host jobs can be cancelled asynchronously */
+    private final Map<Object, RunningCall> runningJobs = new ConcurrentHashMap<>();
     private final BlockFetcher fetcher;
     /** the size of the next call's receiver variable, see {@link ReceiveBufferSize} */
     private final ReceiveBufferSize bufferSize;
-    /** the call for the next block, null when there is none */
-    private volatile Prefetch prefetch;
-    /** a background call whose block is no longer wanted but may still be running */
-    private volatile Prefetch discarded;
+    /** the connections the background calls run on */
+    private final ReadConnections connections;
+    /** how many background calls may be handed out at once: one per connection, none without prefetch */
+    private final int window;
+    /**
+     * the background calls handed out, in the order their blocks are read: the first starts where the block being
+     * read leaves the position, each of the others where the one before it ends. Guarded by itself, as
+     * {@link #cancelJob()} may be called from another thread.
+     */
+    private final Deque<Prefetch> prefetches = new ArrayDeque<>();
+    /** background calls whose blocks are no longer wanted but may still be running, and hold their connections */
+    private final Queue<Prefetch> discarded = new ConcurrentLinkedQueue<>();
+    /** the part of the range being read after the last call handed out, not handed to any call yet; null when none */
+    private MoreData planned;
+    /** how many sequence numbers a call for a part of {@link #planned} covers; null reads all of it in one call */
+    private BigInteger subRangeSpan;
     private volatile long lastRpcMs;
     private long lastWaitMs;
     /** consecutive polls whose resolved range the server refused, see {@link #rangeRejected} */
@@ -129,6 +169,12 @@ public class RetrieveJournal {
     /** @param offsetReader stands in for the {@code QUTCOFFSET} read in tests */
     RetrieveJournal(RetrieveConfig config, JournalInfoRetrieval journalRetrieval, BlockFetcher fetcher, LongSupplier clockMs,
                     SystemTimeZone.OffsetReader offsetReader) {
+        this(config, journalRetrieval, fetcher, clockMs, offsetReader, System::nanoTime);
+    }
+
+    /** @param nanoClock stands in for the monotonic clock that times idle read connections in tests */
+    RetrieveJournal(RetrieveConfig config, JournalInfoRetrieval journalRetrieval, BlockFetcher fetcher, LongSupplier clockMs,
+                    SystemTimeZone.OffsetReader offsetReader, LongSupplier nanoClock) {
         this.config = config;
         this.journalInfoRetrieval = journalRetrieval;
         this.clockMs = clockMs;
@@ -136,12 +182,19 @@ public class RetrieveJournal {
         firstHeaderDecoder = new FirstHeaderDecoder(config.textFactory());
         systemTimeZone = SystemTimeZone.resolve(config.as400(), clockMs, offsetReader);
         entryHeaderDecoder = new EntryHeaderDecoder(config.textFactory(), systemTimeZone);
-        builder = new ParameterListBuilder(config.textFactory());
         pointerHandles = new PointerHandles(config.pointerHandleThreshold());
         bufferSize = new ReceiveBufferSize(config.journalBufferSize());
         journalReceivers = new ReceiverPagination(journalRetrieval, config.maxServerSideEntries(), config.journalInfo());
+        connections = new ReadConnections(config.readConnections(), config.connectionOpener(), pointerHandles,
+                config.pointerHandleThreshold(), nanoClock);
+        window = config.prefetch() ? connections.size() : 0;
+        if (window > 1) {
+            connections.warmUp(config.initialReadConnections());
+        }
+    }
 
-        builder.withJournal(config.journalInfo().journalName(), config.journalInfo().journalLibrary());
+    /** A call running: its host job, and the connection it runs on. */
+    private record RunningCall(Job job, AS400 as400) {
     }
 
     /**
@@ -159,41 +212,15 @@ public class RetrieveJournal {
      */
     public RetrievalState retrieveJournal(JournalProcessedPosition previousPosition) throws Exception {
         reachedHead = false;
-        final Prefetch pending = prefetch;
-        prefetch = null;
+        synchronized (prefetches) {
+            cancelled = false;
+        }
+        connections.closeIdle();
+        final Prefetch pending = nextPrefetch(previousPosition);
         if (pending != null) {
-            if (previousPosition.equals(pending.from())) {
-                final long started = System.nanoTime();
-                try {
-                    final Block block = pending.task().get();
-                    lastWaitMs = elapsedMs(started);
-                    log.debug("using the prefetched block {} after waiting {}ms", pending.range(), lastWaitMs);
-                    return install(block, previousPosition);
-                }
-                catch (InterruptedException e) {
-                    // still running: the next fetch must wait for it
-                    discarded = pending;
-                    throw e;
-                }
-                catch (ExecutionException e) {
-                    lastWaitMs = elapsedMs(started);
-                    final Throwable cause = e.getCause();
-                    if (cause instanceof LostJournalException || cause instanceof InvalidJournalRangeException) {
-                        // as for the synchronous continuation: a stale range is not data loss
-                        log.warn("prefetch of the range {} failed, recalculating the range", pending.range(), cause);
-                    }
-                    else if (cause instanceof Exception ex) {
-                        throw ex;
-                    }
-                    else {
-                        throw e;
-                    }
-                }
-            }
-            else {
-                log.debug("position {} is not the prefetched continuation {}, discarding the prefetched block",
-                        previousPosition, pending.from());
-                pending.discard();
+            final Block block = take(pending);
+            if (block != null) {
+                return install(block, previousPosition, pending.lane().handles(), pending.bufferLength());
             }
         }
 
@@ -204,6 +231,7 @@ public class RetrieveJournal {
             final PositionRange continuation = continuationOpt.get();
             log.debug("continuing within the previous range {}", continuation);
             try {
+                awaitMainLane();
                 return retrieveJournal(previousPosition, continuation);
             }
             catch (LostJournalException | InvalidJournalRangeException e) {
@@ -218,6 +246,8 @@ public class RetrieveJournal {
             }
         }
 
+        // a recalculated range starts afresh: nothing handed out for the previous one is of use
+        discardPrefetches();
         final Optional<PositionRange> rangeOpt = journalReceivers.findRange(config.as400().connection(), previousPosition);
         if (rangeOpt.isPresent()) {
             try {
@@ -271,6 +301,121 @@ public class RetrieveJournal {
         return RetrievalState.NotCalled;
     }
 
+    /**
+     * The background call whose block comes next, taken off the queue, or null when the block has to be read here:
+     * nothing was handed out, the rest of a sub-range that ran out of buffer comes first, or the position is not
+     * where the calls handed out start, e.g. reset by recovery or left part way through a block for a blocking
+     * snapshot, in which case they are all thrown away.
+     */
+    private Prefetch nextPrefetch(JournalProcessedPosition previousPosition) throws InterruptedException {
+        final Prefetch head;
+        synchronized (prefetches) {
+            head = prefetches.peekFirst();
+            if (head != null && startsAt(head, previousPosition)) {
+                return prefetches.pollFirst();
+            }
+        }
+        if (head == null) {
+            // nothing handed out, so nothing planned after it either: see topUp
+            planned = null;
+            return null;
+        }
+        if (moreData != null && previousPosition.equals(moreData.continuation())) {
+            log.debug("reading the rest of the sub-range from {} before the blocks fetched after it", previousPosition);
+            return null;
+        }
+        log.debug("position {} is not the prefetched continuation {}, discarding the prefetched blocks", previousPosition, head.from());
+        discardPrefetches();
+        return null;
+    }
+
+    /**
+     * Whether the block of a call is the one to read from {@code position}. The server reads a range from its first
+     * entry whether or not it was read already: the position alone decides if that entry is skipped, see
+     * {@link #alreadyProcessed}. So the sub-range after one whose buffer filled up just before its last entry still
+     * serves the position the server left there, its last entry not read yet.
+     */
+    private static boolean startsAt(Prefetch prefetch, JournalProcessedPosition position) {
+        return position.isOffsetSet() && prefetch.from().isOffsetSet()
+                && position.asJournalPosition().equals(prefetch.from().asJournalPosition());
+    }
+
+    /** The block of a background call, or null when the call found its range stale and the range is to be recalculated. */
+    private Block take(Prefetch pending) throws Exception {
+        final long started = System.nanoTime();
+        try {
+            final Block block = pending.task().get();
+            lastWaitMs = elapsedMs(started);
+            connections.release(pending.lane(), false);
+            log.debug("using the prefetched block {} from {} after waiting {}ms", pending.range(), pending.lane(), lastWaitMs);
+            return block;
+        }
+        catch (InterruptedException e) {
+            // still running: the next fetch must wait for it
+            discarded.add(pending);
+            throw e;
+        }
+        catch (ExecutionException e) {
+            lastWaitMs = elapsedMs(started);
+            final Throwable cause = e.getCause();
+            // a stale range or a journal error says nothing about the connection
+            connections.release(pending.lane(), cause instanceof IOException);
+            if (isCancelled()) {
+                // cancelJob ended the call or closed its connection: the cancellation reaches the caller, nothing is
+                // read again, which would reconnect what the cancel just closed
+                if (cause instanceof Exception ex) {
+                    throw ex;
+                }
+                throw e;
+            }
+            if (cause instanceof LostJournalException || cause instanceof InvalidJournalRangeException) {
+                // as for the synchronous continuation: a stale range is not data loss
+                log.warn("prefetch of the range {} failed, recalculating the range", pending.range(), cause);
+                return null;
+            }
+            if (!pending.lane().isMain() && cause instanceof IOException) {
+                // the extra connection failed, to open or during the call, not the main one or the journal: the range
+                // is read again from the position on the main connection, and this one rests for a while, so that a
+                // host refusing more sessions does not fail every poll. Nothing reaches the streaming loop, whose
+                // reconnect would replace the healthy main connection
+                if (!(cause instanceof ReadConnections.ClosedWhileOpening)) {
+                    log.warn("journal read connection {} failed reading {}, reading on the others for {}ms", pending.lane(), pending.range(),
+                            ReadConnections.IDLE_CLOSE_MS, cause);
+                    connections.rest(pending.lane());
+                }
+                return null;
+            }
+            if (cause instanceof Exception ex) {
+                throw ex;
+            }
+            throw e;
+        }
+    }
+
+    private boolean isCancelled() {
+        synchronized (prefetches) {
+            return cancelled;
+        }
+    }
+
+    /** Throws away every call handed out and what was planned after them, once they have finished. */
+    private void discardPrefetches() throws InterruptedException {
+        planned = null;
+        final List<Prefetch> abandoned;
+        synchronized (prefetches) {
+            abandoned = new ArrayList<>(prefetches);
+            prefetches.clear();
+        }
+        discarded.addAll(abandoned);
+        awaitDiscarded();
+    }
+
+    private int queued() {
+        synchronized (prefetches) {
+            return prefetches.size();
+        }
+    }
+
     /** where a call that ran out of buffer said to carry on from, and the end of the range it was given */
     record MoreData(JournalProcessedPosition continuation, JournalPosition end) {
     }
@@ -319,27 +464,56 @@ public class RetrieveJournal {
         return Optional.of(new PositionRange(false, new JournalProcessedPosition(previousPosition), end));
     }
 
+    /**
+     * Ends the host jobs of the calls running and closes the connections other than the main one. The blocks handed
+     * out are no longer wanted. Safe from any thread.
+     */
     public void cancelJob() {
-        final Prefetch pending = prefetch;
-        prefetch = null;
-        if (pending != null) {
-            discarded = pending;
+        final List<Prefetch> abandoned;
+        synchronized (prefetches) {
+            abandoned = new ArrayList<>(prefetches);
+            prefetches.clear();
+            // with the queue: a call queued before this point opens no connection after it, and none is queued
+            // until the next poll
+            connections.invalidate();
+            cancelled = true;
         }
-        Job job = ibmiJob.get();
-        if (job == null) {
+        discarded.addAll(abandoned);
+        try {
+            killRunningJobs();
+        }
+        finally {
+            // after the kill, which reaches the jobs through the main connection: these go with the jobs they ran
+            connections.closeExtras();
+        }
+    }
+
+    private void killRunningJobs() {
+        final List<RunningCall> calls = List.copyOf(runningJobs.values());
+        if (calls.isEmpty()) {
             log.debug("No job to cancel");
             return;
         }
+        final List<Job> jobs = calls.stream().map(RunningCall::job).toList();
         AS400 killerAs400 = null;
         try {
-            AS400 as400 = config.as400().connection();
+            // a copy of a connection a call runs on, not the main connection's holder: that would reconnect a dead main
+            // connection, which closes it first, which cancels the calls again, and so on (the copy is not connected)
+            final AS400 as400 = calls.get(0).as400();
             killerAs400 = (as400 instanceof SecureAS400) ? new SecureAS400(as400) : new AS400(as400);
-            final Job killer = new Job(killerAs400, job.getName(), job.getUser(), job.getNumber());
-            log.info("Killing job {}/{}/{}", job.getName(), job.getUser(), job.getNumber());
-            killer.end(0);
+            for (final Job job : jobs) {
+                try {
+                    final Job killer = new Job(killerAs400, job.getName(), job.getUser(), job.getNumber());
+                    log.info("Killing job {}/{}/{}", job.getName(), job.getUser(), job.getNumber());
+                    killer.end(0);
+                }
+                catch (Throwable e) {
+                    log.error("Failed to cancel job name {} user {} number {}", job.getName(), job.getUser(), job.getNumber(), e);
+                }
+            }
         }
         catch (Throwable e) {
-            log.error("Failed to cancel job name {} user {} number {}", job.getName(), job.getUser(), job.getNumber(), e);
+            log.error("Failed to cancel the jobs of {} running journal calls", jobs.size(), e);
         }
         finally {
             if (killerAs400 != null) {
@@ -376,9 +550,10 @@ public class RetrieveJournal {
 
         awaitDiscarded();
         final long started = System.nanoTime();
-        final Block block = fetcher.fetch(config.as400().connection(), previousPosition, range, bufferSize.current());
+        final int bufferLength = bufferSize.current();
+        final Block block = fetcher.fetch(config.as400().connection(), previousPosition, range, bufferLength);
         lastWaitMs = elapsedMs(started);
-        return install(block, previousPosition);
+        return install(block, previousPosition, connections.main().handles(), bufferLength);
     }
 
     /** One {@code QjoRetrieveJournalEntries} call, replaceable in tests. */
@@ -392,6 +567,13 @@ public class RetrieveJournal {
 
     /** The parameters of the call reading {@code range} into a receiver variable of {@code bufferLength} bytes. */
     ProgramParameter[] readParameters(PositionRange range, int bufferLength) {
+        return parameters(range, bufferLength).build();
+    }
+
+    /** A builder of its own for each call: calls on other connections build theirs at the same time. */
+    private ParameterListBuilder parameters(PositionRange range, int bufferLength) {
+        final ParameterListBuilder builder = new ParameterListBuilder(config.textFactory());
+        builder.withJournal(config.journalInfo().journalName(), config.journalInfo().journalLibrary());
         builder.init();
         builder.withBufferLenth(bufferLength);
         builder.filterJournalEntryType(REQURED_ENTRY_TYPES);
@@ -402,10 +584,13 @@ public class RetrieveJournal {
             builder.withFileFilters(config.includeFiles());
         }
         builder.withRange(range);
-        return builder.build();
+        return builder;
     }
 
-    /** Runs the call. Touches none of the block being read; {@code as400} is resolved by the caller. */
+    /**
+     * Runs the call. Touches none of the block being read; {@code as400} is resolved by the caller. Runs on several
+     * threads at once, one per read connection.
+     */
     Block fetch(AS400 as400, JournalProcessedPosition from, PositionRange range, int bufferLength) throws Exception {
         // TODO end could be optional for filtering or use same mechanism as non
         // filtering?
@@ -413,7 +598,8 @@ public class RetrieveJournal {
 
         final ServiceProgramCall spc = new ServiceProgramCall(as400);
         spc.getServerJob().setLoggingLevel(0);
-        final ProgramParameter[] parameters = readParameters(range, bufferLength);
+        final ParameterListBuilder builder = parameters(range, bufferLength);
+        final ProgramParameter[] parameters = builder.build();
 
         spc.setProgram(JournalInfoRetrieval.JOURNAL_SERVICE_LIB, parameters);
         spc.setProcedureName("QjoRetrieveJournalEntries");
@@ -422,26 +608,40 @@ public class RetrieveJournal {
         final Job serverJob = spc.getServerJob();
         final String job = serverJob == null ? null
                 : serverJob.getName() + '/' + serverJob.getUser() + '/' + serverJob.getNumber();
-        ibmiJob.set(serverJob); // capture so we can asynchronously cancel it
+        // capture so we can asynchronously cancel it; keyed by this call, not by the job's own equality
+        final Object call = new Object();
+        if (serverJob != null) {
+            runningJobs.put(call, new RunningCall(serverJob, as400));
+        }
         final long started = System.nanoTime();
         boolean success;
         try {
             success = spc.run();
         }
         finally {
-            ibmiJob.set(null); // job finished
+            runningJobs.remove(call); // job finished
             lastRpcMs = elapsedMs(started);
         }
         if (success) {
             final byte[] data = parameters[0].getOutputData();
-            return new Block(data, firstHeaderDecoder.decode(data, end), end, range, job);
+            final FirstHeader first;
+            synchronized (firstHeaderDecoder) {
+                first = firstHeaderDecoder.decode(data, end);
+            }
+            return new Block(data, first, end, range, job);
         }
         log.debug("retrieve from {} to {} status {}", range.start(), range.end(), success);
-        return reThrowIfFatal(from, spc, end, range, job);
+        return reThrowIfFatal(from, spc, end, range, job, builder);
     }
 
-    /** Makes the block the one being read and starts fetching the rest of its range, if any. */
-    private RetrievalState install(Block block, JournalProcessedPosition previousPosition) throws IOException {
+    /**
+     * Makes the block the one being read and starts fetching the rest of its range, if any.
+     *
+     * @param handles   the pointer handles of the job that returned it
+     * @param askedFor  the size of the receiver variable the call asked for
+     */
+    private RetrievalState install(Block block, JournalProcessedPosition previousPosition, PointerHandles handles, int askedFor)
+            throws IOException {
         this.offset = -1;
         this.entryHeader = null;
         this.position = new JournalProcessedPosition(previousPosition);
@@ -450,12 +650,23 @@ public class RetrieveJournal {
         this.header = block.header();
         this.endProven = journalReceivers.endProven(block.range());
         // before the next prefetch is armed, so the read never shares the connection with our own call
-        systemTimeZone.refreshIfDue(config.as400());
+        systemTimeZone.refreshIfDue(() -> {
+            try {
+                awaitMainLane();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted waiting for the call on the main connection");
+            }
+            return config.as400().connection();
+        });
         // handles belong to this job; if it is not the one that allocated the outstanding ones they
         // died with their own job and the budget starts again
-        pointerHandles.observeJob(block.job());
+        handles.observeJob(block.job());
+        // all of them, before topUp may hand the lane the block came on another call: the server allocated a handle
+        // for each entry it returned, whether it is read or not, and a lane is replaced before a call once spent
+        countPointerHandles(handles);
         totalTransferred += header.totalBytes();
-        final int askedFor = bufferSize.current();
         // before a prefetch is armed: it is sized by the block it continues
         bufferSize.after(header);
         log.debug("retrieve from {} to {} header {}, buffer {} bytes, next {} bytes", block.range().start(), block.range().end(),
@@ -485,50 +696,237 @@ public class RetrieveJournal {
         }
         final MoreData more = moreDataAfter(header, block.range());
         reachedHead = more == null && journalReceivers.endsAtHead(block.range());
-        if (more == null) {
-            return RetrievalState.Success;
+        if (more != null) {
+            if (queued() == 0 && planned == null) {
+                // the rest of a range read from its start; with something still planned, the block is the last
+                // sub-range handed out, the backlog having shrunk to one call at a time
+                planned = more;
+                subRangeSpan = subRangeSpan(block.range(), previousPosition, more, askedFor);
+            }
+            else {
+                // a sub-range ran out of buffer: the rest of it comes before the sub-ranges already handed out
+                if (subRangeSpan != null) {
+                    subRangeSpan = Optional.ofNullable(measuredSpan(previousPosition, more.continuation(), askedFor, bufferSize.ceiling()))
+                            .orElse(subRangeSpan);
+                }
+                final Optional<PositionRange> rest = continuationRange(more, more.continuation());
+                if (!shouldPrefetch() || rest.isEmpty() || !arm(rest.get(), true)) {
+                    moreData = more;
+                }
+            }
         }
-        if (shouldPrefetch()) {
-            armPrefetch(more);
+        else if (subRangeSpan != null && header.totalBytes() < askedFor / 2) {
+            // a sub-range read to its end in less than half a buffer: the entries thinned out, or none of the captured
+            // files' are there, and the sub-ranges cut from now on can be longer
+            subRangeSpan = subRangeSpan.shiftLeft(1);
         }
-        else {
-            moreData = more;
-        }
-        return RetrievalState.MoreDataAvailable;
+        topUp();
+        return more == null ? RetrievalState.Success : RetrievalState.MoreDataAvailable;
     }
 
     /** Not while the pointer handle budget is spent: the connection is about to be replaced. */
     private boolean shouldPrefetch() {
-        return config.prefetch() && !pointerHandles.shouldCycle();
+        return window > 0 && !pointerHandles.shouldCycle();
     }
 
-    private void armPrefetch(MoreData more) throws IOException {
-        final JournalProcessedPosition from = more.continuation();
-        final Optional<PositionRange> rangeOpt = continuationRange(more, from);
-        if (rangeOpt.isEmpty()) {
-            moreData = more;
+    /**
+     * Hands what is planned to background calls, a sub-range each, while a connection is free. Whatever no call could
+     * be handed, with none handed out before it, is read on this thread from where the block leaves the position.
+     */
+    private void topUp() throws IOException {
+        if (shouldPrefetch()) {
+            while (planned != null && queued() < lanesForBacklog()) {
+                // on one connection, all of the rest in one call: the server fills the buffer and says where to go on
+                final PositionRange next = nextSubRange(planned, lanesForBacklog() > 1 ? subRangeSpan : null);
+                if (next == null) {
+                    // nothing left of the range: the next poll works out where to go from the journal again
+                    planned = null;
+                }
+                else if (arm(next, false)) {
+                    planned = after(next, planned);
+                }
+                else {
+                    break;
+                }
+            }
+        }
+        if (planned != null && queued() == 0 && moreData == null) {
+            moreData = planned;
+            planned = null;
+        }
+    }
+
+    /**
+     * How many calls the rest of the range is worth: one, then one more for each {@code catchUpBacklogBuffers} buffers
+     * left in it, counting what is handed out, up to one per connection. A sub-range is three quarters of a buffer.
+     * Drops back to one as the range drains, so the last of it is read in one call and the other connections fall idle.
+     */
+    private int lanesForBacklog() {
+        if (window < 2 || subRangeSpan == null || planned == null) {
+            return Math.min(window, 1);
+        }
+        final JournalProcessedPosition from = planned.continuation();
+        final JournalPosition end = planned.end();
+        if (!from.getReceiver().equals(end.receiver())) {
+            return window;
+        }
+        return lanesFor(end.getOffset().subtract(from.getOffset()), subRangeSpan, queued(), window, config.catchUpBacklogBuffers());
+    }
+
+    /** see {@link #lanesForBacklog()}; in BigInteger, as a receiver's sequence numbers span up to 2^64 */
+    static int lanesFor(BigInteger left, BigInteger span, int queued, int window, int backlogBuffers) {
+        final BigInteger[] subRanges = left.max(BigInteger.ZERO).divideAndRemainder(span);
+        final BigInteger buffers = subRanges[0].add(BigInteger.valueOf(queued + subRanges[1].signum())).multiply(BigInteger.valueOf(3))
+                .divide(BigInteger.valueOf(4));
+        final BigInteger lanes = BigInteger.ONE.add(buffers.divide(BigInteger.valueOf(backlogBuffers)));
+        return lanes.min(BigInteger.valueOf(window)).intValue();
+    }
+
+    /**
+     * How many sequence numbers each call for the rest of a range covers, see {@link #measuredSpan}. Null, all of the
+     * rest in one call, with one connection, or when the range's end is not proven, see {@link ReceiverPagination#endProven}.
+     *
+     * @param filled the buffer the block that filled it asked for
+     */
+    private BigInteger subRangeSpan(PositionRange range, JournalProcessedPosition from, MoreData more, int filled) {
+        if (window < 2 || range.fromBeginning() || !endProven) {
+            return null;
+        }
+        return measuredSpan(from, more.continuation(), filled, bufferSize.ceiling());
+    }
+
+    /**
+     * Three quarters of what a call for a sub-range covers at the density of a block that filled its buffer, so that a
+     * sub-range of the same density fits in one call. The block that starts a catch-up is often read with a small
+     * buffer, see {@link ReceiveBufferSize}, and the calls for the sub-ranges ask for {@code buffer.size}.
+     *
+     * @param filled   the size of the buffer the block filled
+     * @param callSize the size of the buffer a call for a sub-range asks for
+     */
+    static BigInteger measuredSpan(JournalProcessedPosition from, JournalProcessedPosition continuation, int filled, int callSize) {
+        if (!from.isOffsetSet() || !continuation.getReceiver().equals(from.getReceiver())) {
+            return null;
+        }
+        final BigInteger covered = continuation.getOffset().subtract(from.getOffset());
+        if (covered.signum() <= 0) {
+            return null;
+        }
+        return covered.multiply(BigInteger.valueOf(3L * callSize)).divide(BigInteger.valueOf(4L * Math.max(1, filled))).max(BigInteger.ONE);
+    }
+
+    /**
+     * The first sub-range of what is planned: {@code span} sequence numbers from its start, or all of it when it is
+     * not longer than that or {@code span} is null. Never crosses a receiver, as no range does. Null when nothing is
+     * left of it.
+     */
+    static PositionRange nextSubRange(MoreData planned, BigInteger span) {
+        final Optional<PositionRange> rest = continuationRange(planned, planned.continuation());
+        if (rest.isEmpty() || span == null) {
+            return rest.orElse(null);
+        }
+        final JournalProcessedPosition from = planned.continuation();
+        final JournalPosition end = planned.end();
+        final BigInteger cut = from.getOffset().add(span);
+        if (!from.getReceiver().equals(end.receiver()) || cut.compareTo(end.getOffset()) >= 0) {
+            return rest.get();
+        }
+        return new PositionRange(false, new JournalProcessedPosition(from), new JournalPosition(cut, end.receiver()));
+    }
+
+    /**
+     * What is left planned once {@code subRange} is handed out: from its end, already read by then, to the end of the
+     * range. Null when it reaches the end.
+     */
+    static MoreData after(PositionRange subRange, MoreData planned) {
+        if (subRange.end().equals(planned.end())) {
+            return null;
+        }
+        return new MoreData(new JournalProcessedPosition(subRange.end(), Instant.EPOCH, true), planned.end());
+    }
+
+    /**
+     * Starts the call for {@code range} on a free connection, to be read after the calls handed out, or before them.
+     *
+     * @return false when no connection is free
+     */
+    private boolean arm(PositionRange range, boolean first) throws IOException {
+        synchronized (prefetches) {
+            if (cancelled) {
+                return false;
+            }
+        }
+        final ReadConnections.Lane lane = connections.acquire();
+        if (lane == null) {
+            return false;
+        }
+        final AS400 main;
+        try {
+            // resolved on the caller's thread, the holder is not thread safe
+            main = lane.isMain() ? config.as400().connection() : null;
+        }
+        catch (IOException | RuntimeException e) {
+            connections.release(lane, false);
+            throw e;
+        }
+        log.debug("prefetching {} on {}", range, lane);
+        synchronized (prefetches) {
+            if (cancelled) {
+                connections.release(lane, false);
+                return false;
+            }
+            // with the queue, see cancelJob
+            final Prefetch started = Prefetch.start(fetcher, connections, lane, main, range, bufferSize.ceiling(), connections.generation());
+            if (first) {
+                prefetches.addFirst(started);
+            }
+            else {
+                prefetches.addLast(started);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Waits for the background call on the main connection, if one is handed out, before a call on this thread uses
+     * that connection: the two would otherwise run one after the other in its host job, see {@link ReadConnections}.
+     * Its block stays queued, a failure is reported when it is taken.
+     */
+    private void awaitMainLane() throws InterruptedException {
+        final Prefetch onMain;
+        synchronized (prefetches) {
+            onMain = prefetches.stream().filter(p -> p.lane().isMain()).findFirst().orElse(null);
+        }
+        if (onMain == null || onMain.task().isDone()) {
             return;
         }
-        // resolved on the caller's thread, the holder is not thread safe
-        final AS400 as400 = config.as400().connection();
-        final PositionRange range = rangeOpt.get();
-        log.debug("prefetching the rest of the range {}", range);
-        prefetch = Prefetch.start(fetcher, as400, from, range, bufferSize.current());
+        log.debug("waiting for the call for {} on the main connection before using it on this thread", onMain.range());
+        try {
+            onMain.task().get();
+        }
+        catch (ExecutionException e) {
+            // reported when its block is taken
+        }
     }
 
-    /** A background call never overlaps with a foreground one. */
+    /** A background call never overlaps with a foreground one, nor holds a connection it no longer needs. */
     private void awaitDiscarded() throws InterruptedException {
-        final Prefetch leftover = discarded;
-        if (leftover != null) {
-            leftover.discard();
-            discarded = null;
+        Prefetch leftover;
+        while ((leftover = discarded.peek()) != null) {
+            leftover.discard(connections);
+            discarded.remove(leftover);
         }
     }
 
     /** The connection must not be replaced while this is true. */
     public boolean prefetchInFlight() {
-        final Prefetch pending = prefetch;
-        return pending != null && !pending.task().isDone();
+        synchronized (prefetches) {
+            return prefetches.stream().anyMatch(p -> !p.task().isDone());
+        }
+    }
+
+    /** How many connections other than the main one are open, see {@link ReadConnections}. */
+    public int extraConnectionsOpen() {
+        return connections.openExtras();
     }
 
     /**
@@ -559,33 +957,57 @@ public class RetrieveJournal {
         return (System.nanoTime() - startedNanos) / 1_000_000;
     }
 
-    /** The call for the next block, on a thread of its own. */
-    record Prefetch(JournalProcessedPosition from, PositionRange range, FutureTask<Block> task) {
+    /** The call for a block to come, on a thread of its own and a connection no other call of ours holds. */
+    record Prefetch(JournalProcessedPosition from, PositionRange range, FutureTask<Block> task, ReadConnections.Lane lane,
+            int bufferLength) {
 
-        static Prefetch start(BlockFetcher fetcher, AS400 as400, JournalProcessedPosition from, PositionRange range,
-                              int bufferLength) {
-            final FutureTask<Block> task = new FutureTask<>(() -> fetcher.fetch(as400, from, range, bufferLength));
+        /**
+         * @param main       the main connection when {@code lane} is its lane, otherwise null and the lane's own is opened by the call
+         * @param generation the connections' generation when the call is queued, see {@link ReadConnections#open}
+         */
+        static Prefetch start(BlockFetcher fetcher, ReadConnections connections, ReadConnections.Lane lane, AS400 main,
+                              PositionRange range, int bufferLength, long generation) {
+            final JournalProcessedPosition from = range.start();
+            final FutureTask<Block> task = new FutureTask<>(() -> {
+                if (main != null) {
+                    return fetcher.fetch(main, from, range, bufferLength);
+                }
+                final AS400 as400 = connections.open(lane, generation);
+                try {
+                    return fetcher.fetch(as400, from, range, bufferLength);
+                }
+                finally {
+                    // closed meanwhile, the call may have signed on again by itself: that job is ended here
+                    connections.afterCall(lane, as400, generation);
+                }
+            });
             // a thread per block: nothing to shut down on reconnect or restart
             final Thread thread = new Thread(task, "journal-prefetch");
             thread.setDaemon(true);
             thread.start();
-            return new Prefetch(from, range, task);
+            return new Prefetch(from, range, task, lane, bufferLength);
         }
 
-        /** Waits for the call and drops its block; killing the job would take the shared connection with it. */
-        void discard() throws InterruptedException {
+        /**
+         * Waits for the call, drops its block and gives its connection back; killing the job would take the shared
+         * connection with it.
+         */
+        void discard(ReadConnections connections) throws InterruptedException {
+            boolean failed = false;
             try {
                 task.get();
             }
             catch (ExecutionException e) {
+                failed = e.getCause() instanceof IOException;
                 log.debug("discarded prefetch of {} had failed", range, e.getCause());
             }
+            connections.release(lane, failed);
         }
     }
 
     // package-private for tests
     Block reThrowIfFatal(JournalProcessedPosition retrievePosition, final ServiceProgramCall spc,
-                         JournalProcessedPosition latestJournalPosition, PositionRange range, String job)
+                         JournalProcessedPosition latestJournalPosition, PositionRange range, String job, ParameterListBuilder builder)
             throws LostJournalException, InvalidJournalRangeException, FatalException, ObjectLockedException {
         for (final AS400Message id : spc.getMessageList()) {
             final String idt = id.getID();
@@ -727,9 +1149,33 @@ public class RetrieveJournal {
      * it is counted towards the budget that decides when to end it. See {@link PointerHandles}.
      */
     private EntryHeader decodeEntryHeader(int atOffset) {
-        final EntryHeader decoded = entryHeaderDecoder.decode(outputData, atOffset);
-        pointerHandles.record(decoded.getPointerHandle());
-        return decoded;
+        return entryHeaderDecoder.decode(outputData, atOffset);
+    }
+
+    /** where an RJNE0200 entry header holds the displacement to the next one */
+    static final int NEXT_ENTRY_DISPLACEMENT = 0;
+    /** where an RJNE0200 entry header holds its pointer handle: six displacements, six 8-byte fields */
+    static final int POINTER_HANDLE = 6 * 4 + 6 * 8;
+
+    /**
+     * Notes the pointer handle of every entry of the block. The entry's data is already copied into our own buffer and
+     * the LOB data behind the pointer is read back separately, so the handle itself is of no further use, but the
+     * allocation behind it lives until the job ends, so it is counted towards the budget that decides when to end it.
+     * See {@link PointerHandles}.
+     */
+    private void countPointerHandles(PointerHandles handles) {
+        if (header.size() <= 0) {
+            return;
+        }
+        int at = header.offset();
+        for (int entry = 0; entry < header.size() && at >= 0 && at + POINTER_HANDLE + 4 <= outputData.length; entry++) {
+            handles.record(BinaryConverter.byteArrayToUnsignedInt(outputData, at + POINTER_HANDLE));
+            final long next = BinaryConverter.byteArrayToUnsignedInt(outputData, at + NEXT_ENTRY_DISPLACEMENT);
+            if (next <= 0 || next > Integer.MAX_VALUE - at) {
+                return;
+            }
+            at += (int) next;
+        }
     }
 
     /** The pointer handle budget, which the caller drains between polls by replacing the connection. */

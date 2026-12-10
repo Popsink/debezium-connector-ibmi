@@ -89,7 +89,7 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
             "the largest buffer a call for journal entries may ask for, default 131072 (should not be smaller). Calls "
                     + "start at 131072 bytes; after a call that came back full the next asks for this much, otherwise for "
                     + "twice what the last one returned. A call takes longer the bigger it is, so raise "
-                    + "max.journal.timeout with it; with journal.prefetch two buffers can be live at once.",
+                    + "max.journal.timeout with it; with journal.prefetch, journal.read.connections.max + 1 buffers can be live at once.",
             "131072");
 
     /**
@@ -236,6 +236,39 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
             "Fetch the next block of journal entries in the background while the current one is decoded and "
                     + "dispatched, at the cost of a second buffer of up to buffer.size bytes. Set to false to read one block at a time.",
             DEFAULT_JOURNAL_PREFETCH);
+
+    public static final int DEFAULT_JOURNAL_READ_CONNECTIONS_MAX = 1;
+
+    public static final Field JOURNAL_READ_CONNECTIONS_MAX = Field.create("journal.read.connections.max",
+            "most connections a catch-up reads the journal on",
+            "The most connections, and so host server jobs, a source that is behind reads the journal on at once, the main "
+                    + "one included. Once a call comes back with its buffer full and at least journal.read.connections.backlog.buffers "
+                    + "buffers are left in its range, the rest is cut into consecutive sub-ranges by sequence number and a call "
+                    + "for each runs on a connection of its own; the entries are still delivered in journal order. One "
+                    + "connection reads no faster than its TCP stream, which a long round trip slows down. A connection other "
+                    + "than the main one is closed after two minutes unused. Each one is a host job, and up to this many "
+                    + "buffers of buffer.size are fetched ahead. 1 reads on the main connection only. Needs journal.prefetch.",
+            DEFAULT_JOURNAL_READ_CONNECTIONS_MAX)
+            .withValidation(Field::isPositiveInteger);
+
+    public static final int DEFAULT_JOURNAL_READ_CONNECTIONS_INITIAL = 2;
+
+    public static final Field JOURNAL_READ_CONNECTIONS_INITIAL = Field.create("journal.read.connections.initial",
+            "journal read connections opened at start",
+            "How many of the journal.read.connections.max connections, the main one included, are opened when the task "
+                    + "starts, in the background: a backlog often follows a restart, and opening a connection takes about a "
+                    + "second. They are closed like the others after two minutes unused.",
+            DEFAULT_JOURNAL_READ_CONNECTIONS_INITIAL)
+            .withValidation(Field::isPositiveInteger);
+
+    public static final Field JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS = Field.create("journal.read.connections.backlog.buffers",
+            "buffers of backlog per journal read connection",
+            "How many buffers of buffer.size a catch-up must have left in its range before it reads on a second connection, "
+                    + "and on each further one: up to one connection, then one more per this many buffers, up to "
+                    + "journal.read.connections.max. Below it the rest of the range is read in one call at a time, so a "
+                    + "source tailing the head, or a short burst, stays on the main connection.",
+            RetrieveConfig.DEFAULT_CATCH_UP_BACKLOG_BUFFERS)
+            .withValidation(Field::isPositiveInteger);
 
     public static final boolean DEFAULT_DDS_KEY_REQUIRE_UNIQUE = true;
 
@@ -581,6 +614,18 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
         return config.getBoolean(JOURNAL_PREFETCH);
     }
 
+    public int getJournalReadConnectionsMax() {
+        return config.getInteger(JOURNAL_READ_CONNECTIONS_MAX);
+    }
+
+    public int getJournalReadConnectionsInitial() {
+        return config.getInteger(JOURNAL_READ_CONNECTIONS_INITIAL);
+    }
+
+    public int getJournalReadConnectionsBacklogBuffers() {
+        return config.getInteger(JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS);
+    }
+
     public boolean isUniqueDdsKeyRequired() {
         return config.getBoolean(DDS_KEY_REQUIRE_UNIQUE);
     }
@@ -624,8 +669,8 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
             DIAGNOSTICS_FOLDER, TRIM_NON_XML_CHARSEQUENCE_FIELD_MODE, JOURNAL_CACHE_ADDITIONAL_DELAY, TRANSACTION_MGMT_ENABLED,
             UNAVAILABLE_POSITION_RECOVERY, SNAPSHOT_QUERY_TIME_LIMIT, MAX_RETRIEVAL_TIMEOUT, BLOCKING_SNAPSHOT_PAUSE_TIMEOUT, JOURNAL_LOCK_TIMEOUT,
             CONNECTION_RETRY_TIMEOUT,
-            ERRORS_TOLERANCE, LOB_FETCH, POINTER_HANDLE_THRESHOLD, JOURNAL_PREFETCH, DDS_KEY_REQUIRE_UNIQUE,
-            CONNECTION_PROBE_TIMEOUT_MS);
+            ERRORS_TOLERANCE, LOB_FETCH, POINTER_HANDLE_THRESHOLD, JOURNAL_PREFETCH, JOURNAL_READ_CONNECTIONS_MAX,
+            JOURNAL_READ_CONNECTIONS_INITIAL, JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS, DDS_KEY_REQUIRE_UNIQUE, CONNECTION_PROBE_TIMEOUT_MS);
 
     public static ConfigDef configDef() {
         final ConfigDef c = RelationalDatabaseConnectorConfig.CONFIG_DEFINITION.edit()
@@ -637,7 +682,8 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
                         UNAVAILABLE_POSITION_RECOVERY, SNAPSHOT_QUERY_TIME_LIMIT, MAX_RETRIEVAL_TIMEOUT, BLOCKING_SNAPSHOT_PAUSE_TIMEOUT, JOURNAL_LOCK_TIMEOUT,
                         CONNECTION_RETRY_TIMEOUT,
                         LOB_FETCH,
-                        POINTER_HANDLE_THRESHOLD, JOURNAL_PREFETCH, DDS_KEY_REQUIRE_UNIQUE,
+                        POINTER_HANDLE_THRESHOLD, JOURNAL_PREFETCH, JOURNAL_READ_CONNECTIONS_MAX, JOURNAL_READ_CONNECTIONS_INITIAL,
+                        JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS, DDS_KEY_REQUIRE_UNIQUE,
                         CONNECTION_PROBE_TIMEOUT_MS)
                 .connector(
                         SCHEMA_NAME_ADJUSTMENT_MODE)

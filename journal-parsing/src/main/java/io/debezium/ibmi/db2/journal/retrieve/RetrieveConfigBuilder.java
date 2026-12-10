@@ -34,6 +34,10 @@ public class RetrieveConfigBuilder {
     private boolean filtering;
     private boolean prefetch = true;
     private boolean transactions;
+    private int readConnections = 1;
+    private int initialReadConnections = 1;
+    private int catchUpBacklogBuffers = RetrieveConfig.DEFAULT_CATCH_UP_BACKLOG_BUFFERS;
+    private Connect<AS400, IOException> connectionOpener;
 
     public RetrieveConfigBuilder() {
     }
@@ -141,8 +145,35 @@ public class RetrieveConfigBuilder {
         return this;
     }
 
+    /**
+     * The most connections a catch-up reads the journal on at once, the main one included, each with a call in flight
+     * on a sub-range of its own (Popsink/data-plane#6878). The connections past the first are opened with
+     * {@code connectionOpener}, which must open a new one each time it is asked. One, or no opener, keeps every read on
+     * the main connection.
+     */
+    public RetrieveConfigBuilder withReadConnections(int readConnections, Connect<AS400, IOException> connectionOpener) {
+        this.readConnections = Math.max(1, readConnections);
+        this.connectionOpener = connectionOpener;
+        return this;
+    }
+
+    /** How many read connections, the main one included, are opened at start, ahead of a catch-up; see {@link ReadConnections#warmUp}. */
+    public RetrieveConfigBuilder withInitialReadConnections(int initialReadConnections) {
+        this.initialReadConnections = Math.max(1, initialReadConnections);
+        return this;
+    }
+
+    /**
+     * How many buffers a catch-up must have left in its range before it reads on a second connection, and on each
+     * further one: below it, one call reads the rest of the range, as with a single connection.
+     */
+    public RetrieveConfigBuilder withCatchUpBacklogBuffers(int catchUpBacklogBuffers) {
+        this.catchUpBacklogBuffers = Math.max(1, catchUpBacklogBuffers);
+        return this;
+    }
+
     public RetrieveConfig build() {
         return new RetrieveConfig(as400, textFactory, journalInfo, journalBufferSize, filtering, filterCodes, includeFiles, maxServerSideEntries, dumpFolder,
-                pointerHandleThreshold, prefetch, transactions);
+                pointerHandleThreshold, prefetch, transactions, readConnections, initialReadConnections, catchUpBacklogBuffers, connectionOpener);
     }
 }

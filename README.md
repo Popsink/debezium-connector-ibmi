@@ -343,6 +343,77 @@ bytes it returns (about 3 MB/s on a good link, under 300 KB/s seen in production
 * `journal.prefetch` (default true): the call for the next block is issued in the background while the
   current one is decoded and dispatched, hiding the round trip behind the processing for a second
   buffer's worth of heap.
+* `journal.read.connections.max` (default 1): the most connections a source that is behind reads the
+  journal on at once, the main one included (Popsink/data-plane#6878). Two calls on one connection run one
+  after the other in its host job, and one connection reads no faster than its TCP stream (about 3 MB/s at
+  a 130 ms round trip on PUB400). Once a call comes back full with at least
+  `journal.read.connections.backlog.buffers` buffers left in its range, the rest is cut into consecutive
+  sub-ranges by sequence number, each three quarters of what a full buffer covers, and a call for each runs
+  on a connection of its own. Entries are still delivered in journal order and the offset only moves over
+  what has been delivered. A sub-range that fills its buffer has its rest read before the next one, and the
+  sub-ranges cut after it are shorter; one read to its end in under half a buffer doubles them. On a caching
+  journal the receiver the head is on is never cut (its end is not proven). Each connection is a host job
+  (`QZRCSRVS`) holding temporary storage of about twice `buffer.size`, and up to this many buffers are
+  fetched ahead, so plan heap for `journal.read.connections.max + 1` buffers. Needs `journal.prefetch`; 1
+  reads on the main connection only. It helps only where one connection is the limit; see "Reading a
+  backlog over several connections" below for when to enable it, measured.
+* `journal.read.connections.backlog.buffers` (default 2): the buffers a catch-up must have left in its
+  range to read on a second connection, and on each further one: one connection, plus one per this many
+  buffers left, up to the maximum. Below it the rest of the range is read one call at a time, so a source at
+  the head or a short burst stays on the main connection, and the end of a catch-up drops back to one.
+* `journal.read.connections.initial` (default 2, never more than the maximum, so none with the default
+  maximum of 1): how many connections, the main one included, are opened in the background when the task
+  starts, since a backlog often follows a restart and a sign-on takes about
+  a second. Any connection other than the main one is closed after two minutes unused, so an idle source
+  keeps the main connection only; they show as `extra read connections` in the diagnostics. A connection
+  that fails, to open or during a call, is left alone for two minutes, and the rest of the range is worked
+  out again from the position (the blocks already fetched after the failed one are fetched again), so a
+  host refusing more sessions slows the catch-up instead of failing it. A connection unused for over a
+  minute is pinged before its next call, as the main one is, and replaced if it does not answer.
+
+**Reading a backlog over several connections: when to enable it.** Off by default
+(`journal.read.connections.max=1`): a source on a usual link, such as PUB400.COM at a 29 ms round trip,
+reads on one connection with no extra host job, and that is the fastest there. The other two defaults are
+the ones to keep once `max` is raised, so enabling it takes that one property. Measured on PUB400 on 2026-12-10 (Popsink/data-plane#6878): a backlog of
+30,000 rows of `CHAR(1000)` (38.4 MB of journal), `buffer.size` 4 MiB, the extra connections already open,
+median time to read it all. The 129 ms round trip is PUB400's 29 ms plus 100 ms added with `netem`:
+
+| Round trip | `backlog.buffers` | 1 connection | 2 connections | 4 connections |
+|---|---|---|---|---|
+| 29 ms | 4 | 2.65 s (14.5 MB/s) | 2.59 s | 3.65 s (slower) |
+| 129 ms | 4 | 10.1 s (3.8 MB/s) | 12.0 s | 7.3 s (1.4×) |
+| 129 ms | 1 | 11.5 s | 9.3 s, either ~6.3 s or ~12.5 s | 5.2 s (2.2×) |
+| 129 ms | 2, 5 rounds | 8.0 s | | 5.0 s (1.6×) |
+| 129 ms | 1, 5 rounds | 8.3 s | | 4.7 s (1.75×) |
+
+(One connection's rate moved between series, 3.8 to 4.8 MB/s: compare within a row.)
+
+* Enable it only for a source whose catch-up is bound by one connection: a long round trip (about 100 ms or
+  more), and the diagnostics line showing a full buffer every call with `waited` close to `rpc` and a low
+  `link rate`. On a short round trip one connection already fills the link and more only add calls.
+* Raise the host's TCP buffers first when the diagnostics show tens of KB `in flight per round trip`
+  (`CHGTCPA TCPSNDBUF`, see above): it lifts every connection's rate at no cost in host jobs. Changing the
+  connector side's socket receive buffer does not help; the window it advertises is already far larger than
+  what the host sends.
+* Use 4 connections, not 2. The reader takes blocks in journal order, so when one call stalls (seen at 2–5 s
+  on PUB400) it waits; with 2 connections nothing covers for it, and a run was as often slower than one
+  connection as faster. With 4 the stalls were absorbed in every run.
+* Keep `journal.read.connections.backlog.buffers` at 2. At 4, a backlog of 9 buffers never used more than
+  3 connections, and its last ~4 buffers were read one call at a time on the main connection (1.4×
+  instead of 1.6–2.2×); 1 measured within noise of 2, and opens connections for shorter bursts.
+* Configuration for such a source: `journal.read.connections.max=4`, the rest at its defaults
+  (`backlog.buffers=2`, `initial=2`, `journal.prefetch=true`).
+* Budget for it: up to `max` host jobs (`QZRCSRVS`) per source while it catches up, each holding about
+  `2 × buffer.size` of temporary storage on the host; `max + 1` buffers of `buffer.size` of heap; `initial`
+  connections for the first two minutes after every start, even with no backlog. Behind an SSH tunnel
+  they are more forwarded channels of the pod's one SSH session, not more sessions. An idle source goes
+  back to one connection after two minutes.
+* Check it worked: `extra read connections` in the diagnostics line during a catch-up, and the `read` and
+  `catch-up` rates against those of the same source before.
+
+These are PUB400 figures with a simulated round trip, and the run-to-run spread is large (one connection
+took between 7 s and 23 s for the same backlog). Compare 1 and 4 connections on the real source before
+rolling it out.
 
 The `Current position diagnostics` line, every five minutes, shows for the last block `rpc` (the call),
 `waited` (how long the streaming thread actually stood still) and `consumed` (walking and dispatching
