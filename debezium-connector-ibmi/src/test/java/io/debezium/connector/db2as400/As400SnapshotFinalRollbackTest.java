@@ -100,10 +100,12 @@ class As400SnapshotFinalRollbackTest {
         verify(stepOne, never()).rollback();
     }
 
-    /** The control: the raw step-1 connection is what failed the snapshot before the fix. */
+    /** The control: the raw step-1 connection is what failed the snapshot before the fix, while it still looks open. */
     @Test
     void the_raw_step_one_connection_still_fails_the_rollback() throws Throwable {
         socketClosedDuringStepFive();
+        // core skips a connection that reports itself closed: one whose socket went without jt400 noticing does not
+        when(stepOne.isClosed()).thenReturn(false);
 
         assertThatThrownBy(() -> finalRollbackOn(stepOne))
                 .isInstanceOf(RuntimeException.class)

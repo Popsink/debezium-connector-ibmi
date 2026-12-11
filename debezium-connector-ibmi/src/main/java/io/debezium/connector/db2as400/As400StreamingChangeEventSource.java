@@ -40,6 +40,8 @@ import io.debezium.ibmi.db2.journal.retrieve.exception.ObjectLockedException;
 import io.debezium.ibmi.db2.journal.retrieve.rjne0200.EntryHeader;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.monitor.OffsetActivityMonitor;
+import io.debezium.pipeline.monitor.OffsetActivityMonitorService;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.pipeline.txmetadata.TransactionContext;
 import io.debezium.relational.TableId;
@@ -87,6 +89,8 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
     private final String database;
     private final SnapshotActivity snapshotActivity;
     private As400OffsetContext offsetContext;
+    private final OffsetActivityMonitorService offsetActivityMonitorService;
+    private OffsetActivityMonitor<As400Partition, As400OffsetContext> offsetActivityMonitor;
 
     public As400StreamingChangeEventSource(As400ConnectorConfig connectorConfig, As400RpcConnection dataConnection,
                                            As400JdbcConnection jdbcConnection, EventDispatcher<As400Partition, TableId> dispatcher,
@@ -102,6 +106,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
         this.schema = schema;
         this.pollInterval = connectorConfig.getPollInterval();
         this.database = jdbcConnection.getRealDatabaseName();
+        this.offsetActivityMonitorService = OffsetActivityMonitorService.lookup(connectorConfig.getServiceRegistry());
     }
 
     @Override
@@ -154,6 +159,8 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                 if (context.isPaused()) {
                     awaitBlockingSnapshots(context, watchDog);
                 }
+                offsetActivityMonitorService.pulse(partition, offsetContext);
+
                 try {
                     try {
                         final RetrievalState state = dataConnection.getJournalEntries(context, offsetContext,
@@ -508,14 +515,14 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                         final Object[] dataBefore = getBefore(tableId, eheader.getMember());
                         final Object[] dataNext = r.decode(schema.getFileDecoder());
 
-                        offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
+                        offsetContext.updateSourceInfo(eheader);
                         dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.UPDATE, dataBefore, dataNext, row);
                     }
                         break;
                     case ADD_ROW1, ADD_ROW2: {
                         // record added
                         final Object[] dataNext = r.decode(schema.getFileDecoder());
-                        offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
+                        offsetContext.updateSourceInfo(eheader);
                         dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.CREATE, null, dataNext, row);
                     }
                         break;
@@ -523,7 +530,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                         // record deleted
                         final Object[] dataBefore = r.decode(schema.getFileDecoder());
 
-                        offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
+                        offsetContext.updateSourceInfo(eheader);
                         dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.DELETE, dataBefore, null, row);
                     }
                         break;
@@ -640,7 +647,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
         }
         log.info("{} emptied at journal entry {} ({}.{}): sent as a truncate", tableId, eheader.getSequenceNumber(), eheader.getJournalCode(),
                 eheader.getEntryType());
-        offsetContext.updateSourceInfo(eheader.getTime(), eheader.getRelativeRecordNumber(), eheader.getMember());
+        offsetContext.updateSourceInfo(eheader);
         dispatchOrBuffer(partition, offsetContext, tableId, eheader, Operation.TRUNCATE, null, null, row);
     }
 
@@ -675,5 +682,13 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
     @Override
     public As400OffsetContext getOffsetContext() {
         return offsetContext;
+    }
+
+    @Override
+    public Optional<OffsetActivityMonitor<As400Partition, As400OffsetContext>> getOffsetActivityMonitor() {
+        if (offsetActivityMonitor == null) {
+            offsetActivityMonitor = new As400OffsetActivityMonitor(connectorConfig.getOffsetActivityMonitorInterval());
+        }
+        return Optional.of(offsetActivityMonitor);
     }
 }

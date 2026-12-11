@@ -5,17 +5,24 @@
  */
 package io.debezium.connector.db2as400;
 
+import java.io.File;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.net.SocketException;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.sql.SQLNonTransientConnectionException;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.function.BooleanSupplier;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -397,9 +404,15 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
      */
     AS400 openConnection() throws IOException {
         try {
-            final AS400 opened = isSecure
-                    ? new SecureAS400(config.getHostname(), config.getUser(), config.getPassword().toCharArray())
-                    : new AS400(config.getHostname(), config.getUser(), config.getPassword().toCharArray());
+            final AS400 opened;
+            if (isSecure) {
+                final SecureAS400 secureAs400 = new SecureAS400(config.getHostname(), config.getUser(), config.getPassword().toCharArray());
+                configureTrustStore(secureAs400, config);
+                opened = secureAs400;
+            }
+            else {
+                opened = new AS400(config.getHostname(), config.getUser(), config.getPassword().toCharArray());
+            }
             final SocketProperties properties = new SocketProperties();
             properties.setSoTimeout(config.getSocketTimeout());
             opened.setSocketProperties(properties);
@@ -421,6 +434,30 @@ public class As400RpcConnection implements AutoCloseable, Connect<AS400, IOExcep
     /** Empty when the journal could not be resolved at startup. */
     public Optional<JournalInfo> getJournalInfo() {
         return Optional.ofNullable(journalInfo);
+    }
+
+    static void configureTrustStore(SecureAS400 as400, As400ConnectorConfig config) throws IOException, GeneralSecurityException {
+        String path = config.getJournalTruststore();
+        String password = config.getJournalTruststorePassword();
+        if (path == null && password == null) {
+            return;
+        }
+        if (path == null || path.isBlank() || password == null) {
+            throw new IllegalArgumentException("Both journal.ssl.truststore.location and journal.ssl.truststore.password must be configured");
+        }
+
+        char[] passwordChars = password.toCharArray();
+        try {
+            KeyStore trustStore = KeyStore.getInstance(new File(path), passwordChars);
+            TrustManagerFactory trustManagers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            trustManagers.init(trustStore);
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(null, trustManagers.getTrustManagers(), null);
+            as400.setSSLSocketFactory(context.getSocketFactory());
+        }
+        finally {
+            Arrays.fill(passwordChars, '\0');
+        }
     }
 
     public JournalPosition getCurrentPosition() throws RpcException {

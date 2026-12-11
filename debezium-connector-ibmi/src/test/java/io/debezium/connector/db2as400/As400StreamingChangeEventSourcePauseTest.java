@@ -34,6 +34,7 @@ import io.debezium.ibmi.db2.journal.retrieve.RetrievalState;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.ChangeEventSource.ChangeEventSourceContext;
+import io.debezium.service.spi.ServiceRegistry;
 import io.debezium.util.Clock;
 
 /**
@@ -323,6 +324,8 @@ public class As400StreamingChangeEventSourcePauseTest {
         final As400JdbcConnection jdbcConnection = mock(As400JdbcConnection.class);
         when(jdbcConnection.getRealDatabaseName()).thenReturn("DB");
 
+        // no service registered: the offset activity monitor lookup falls back to its no-op
+        when(config.getServiceRegistry()).thenReturn(mock(ServiceRegistry.class));
         return new As400StreamingChangeEventSource(config, dataConnection, jdbcConnection,
                 mock(EventDispatcher.class), errorHandler, Clock.SYSTEM, mock(As400DatabaseSchema.class),
                 snapshotActivity);

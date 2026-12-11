@@ -150,8 +150,8 @@ public class As400SnapshotChangeEventSource
     }
 
     /**
-     * Debezium keeps this {@link Connection} from step 1 and only calls {@code rollback()} on it, in the
-     * {@code finally} of the snapshot. {@code rollbackTransaction} is private in core, so the returned object
+     * Debezium keeps this {@link Connection} from step 1 and only calls {@code isClosed()} then {@code rollback()}
+     * on it, in the {@code finally} of the snapshot. {@code rollbackTransaction} is private in core, so the returned object
      * is where the fix lives: every call goes to the wrapper's <em>current</em> connection, which
      * {@link As400JdbcConnection#connection()} may have replaced mid-snapshot, and the rollback ignores a
      * connection that is gone - a schema snapshot that already persisted its history then completes instead
@@ -169,6 +169,11 @@ public class As400SnapshotChangeEventSource
                     if ("rollback".equals(method.getName()) && method.getParameterCount() == 0) {
                         rollbackCurrent(wrapper);
                         return null;
+                    }
+                    if ("isClosed".equals(method.getName()) && method.getParameterCount() == 0) {
+                        // the view is never closed: rollbackCurrent checks the current connection itself, and
+                        // asking an unreachable host here would fail the snapshot the rollback lets complete
+                        return false;
                     }
                     try {
                         return method.invoke(wrapper.connection(), args);

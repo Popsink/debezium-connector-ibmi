@@ -12,6 +12,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.kafka.connect.data.Struct;
 import org.junit.jupiter.api.Test;
 
 import io.debezium.config.CommonConnectorConfig;
@@ -19,6 +20,7 @@ import io.debezium.config.Configuration;
 import io.debezium.ibmi.db2.journal.retrieve.JournalProcessedPosition;
 import io.debezium.ibmi.db2.journal.retrieve.JournalReceiver;
 import io.debezium.ibmi.db2.journal.retrieve.UntaggedDecisions;
+import io.debezium.ibmi.db2.journal.retrieve.rjne0200.EntryHeader;
 import io.debezium.pipeline.source.snapshot.incremental.AbstractIncrementalSnapshotContext;
 import io.debezium.pipeline.source.snapshot.incremental.DataCollection;
 import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
@@ -27,12 +29,19 @@ import io.debezium.relational.TableId;
 /**
  * Verifies that an in-progress incremental snapshot survives the
  * {@link As400OffsetContext#getOffset()} → {@link As400OffsetContext.Loader#load(Map)}
- * round-trip, so that connector restarts resume the snapshot instead of dropping its state.
+ * round-trip, so that connector restarts resume the snapshot instead of dropping its state,
+ * and that {@code updateSourceInfo} and {@code event} stamp {@code source.sequence} from the
+ * correct source.
  */
 public class As400OffsetContextTest {
 
     private static final String CORRELATION_ID = "test-correlation-id";
     private static final String DATA_COLLECTION = "MYDB.MYSCHEMA.MYTABLE";
+
+    private static final BigInteger CHECKPOINT = BigInteger.valueOf(100L);
+    private static final BigInteger ENTRY_SEQUENCE = BigInteger.valueOf(101L);
+    /** file, library and member, ten characters each, as the journal entry carries them */
+    private static final String OBJECT_NAME = "MYTABLE   MYSCHEMA  MYMEMBER  ";
 
     private As400ConnectorConfig newConfig() {
         return new As400ConnectorConfig(Configuration.create()
@@ -41,9 +50,9 @@ public class As400OffsetContextTest {
                 .build());
     }
 
-    private JournalProcessedPosition newPosition() {
+    private JournalProcessedPosition newPosition(BigInteger offset) {
         return new JournalProcessedPosition(
-                BigInteger.valueOf(82),
+                offset,
                 new JournalReceiver("RECV008", "RCV_LIB"),
                 Instant.ofEpochSecond(123_456L),
                 true);
@@ -52,7 +61,7 @@ public class As400OffsetContextTest {
     @Test
     public void inProgressIncrementalSnapshotSurvivesOffsetRoundTrip() {
         final As400ConnectorConfig config = newConfig();
-        final As400OffsetContext original = new As400OffsetContext(config, newPosition());
+        final As400OffsetContext original = new As400OffsetContext(config, newPosition(BigInteger.valueOf(82)));
 
         @SuppressWarnings("unchecked")
         final IncrementalSnapshotContext<TableId> snapshot = (IncrementalSnapshotContext<TableId>) original
@@ -94,7 +103,7 @@ public class As400OffsetContextTest {
     @Test
     public void noIncrementalSnapshotKeysWhenSnapshotNotRunning() {
         final As400ConnectorConfig config = newConfig();
-        final As400OffsetContext original = new As400OffsetContext(config, newPosition());
+        final As400OffsetContext original = new As400OffsetContext(config, newPosition(BigInteger.valueOf(82)));
 
         final Map<String, ?> offset = original.getOffset();
 
@@ -112,7 +121,7 @@ public class As400OffsetContextTest {
     @Test
     public void untaggedColumnDecisionsSurviveOffsetRoundTrip() {
         final As400ConnectorConfig config = newConfig();
-        final As400OffsetContext original = new As400OffsetContext(config, newPosition());
+        final As400OffsetContext original = new As400OffsetContext(config, newPosition(BigInteger.valueOf(82)));
         assertThat(original.getOffset()).doesNotContainKey(As400OffsetContext.UNTAGGED_CCSID);
 
         config.untaggedDecisions().putIfAbsent("LIB.T.NAME", 1388);
@@ -124,5 +133,59 @@ public class As400OffsetContextTest {
         new As400OffsetContext.Loader(restarted).load(offset);
         assertThat(restarted.untaggedDecisions().get("LIB.T.NAME")).hasValue(1388);
         assertThat(restarted.untaggedDecisions().get("LIB.T.PWD")).hasValue(UntaggedDecisions.HEX);
+    }
+
+    @Test
+    public void updateSourceInfoStampsGivenSequenceNotCheckpoint() {
+        final As400ConnectorConfig config = newConfig();
+        final As400OffsetContext offsetContext = new As400OffsetContext(config, newPosition(CHECKPOINT));
+
+        // entry without its own receiver (the common case): sequence comes from the entry, receiver falls back to position
+        final EntryHeader entryHeader = new EntryHeader(-1, -1, -1L, ENTRY_SEQUENCE, BigInteger.TWO,
+                Instant.ofEpochSecond(200_000L), 'R', "UP", OBJECT_NAME, BigInteger.TEN, -1, -1, "", "", BigInteger.valueOf(7L));
+        offsetContext.updateSourceInfo(entryHeader);
+
+        final Struct source = offsetContext.getSourceInfo();
+        assertThat(source.getString("sequence"))
+                .as("source.sequence must be the dispatched entry's own sequence")
+                .isEqualTo(ENTRY_SEQUENCE.toString());
+        assertThat(source.getString("sequence"))
+                .as("source.sequence must not echo the lagging checkpoint (position.getOffset())")
+                .isNotEqualTo(CHECKPOINT.toString());
+        assertThat(offsetContext.getOffset().get(As400OffsetContext.EVENT_SEQUENCE))
+                .as("the committed checkpoint offset is left untouched by updateSourceInfo")
+                .isEqualTo(CHECKPOINT.toString());
+    }
+
+    @Test
+    public void updateSourceInfoStampsReceiverFromEntryAcrossRollover() {
+        final As400ConnectorConfig config = newConfig();
+        final As400OffsetContext offsetContext = new As400OffsetContext(config, newPosition(CHECKPOINT));
+
+        // the position (RECV008/RCV_LIB) has not yet been advanced past the rollover boundary,
+        // but the dispatched entry already names the new receiver
+        final EntryHeader entryHeader = new EntryHeader(-1, -1, -1L, BigInteger.valueOf(101L), BigInteger.TWO,
+                Instant.ofEpochSecond(200_000L), 'R', "UP", OBJECT_NAME, BigInteger.TEN, -1, -1, "RECV009", "RCV_LIB", BigInteger.valueOf(7L));
+        offsetContext.updateSourceInfo(entryHeader);
+
+        final Struct source = offsetContext.getSourceInfo();
+        assertThat(source.getString("sequence")).isEqualTo("101");
+        assertThat(source.getString("receiver"))
+                .as("receiver must follow the entry across a rollover, not the lagging position")
+                .isEqualTo("RECV009");
+        assertThat(source.getString("receiver_library")).isEqualTo("RCV_LIB");
+        assertThat(source.getString("rrn")).isEqualTo("7");
+    }
+
+    @Test
+    public void eventStampsCheckpointSequenceForSnapshotPath() {
+        final As400ConnectorConfig config = newConfig();
+        final As400OffsetContext offsetContext = new As400OffsetContext(config, newPosition(CHECKPOINT));
+
+        offsetContext.event(new TableId("MYDB", "MYSCHEMA", "MYTABLE"), Instant.ofEpochSecond(200_000L));
+
+        assertThat(offsetContext.getSourceInfo().getString("sequence"))
+                .as("event() (snapshot) stamps source.sequence from the processed offset by design")
+                .isEqualTo(CHECKPOINT.toString());
     }
 }

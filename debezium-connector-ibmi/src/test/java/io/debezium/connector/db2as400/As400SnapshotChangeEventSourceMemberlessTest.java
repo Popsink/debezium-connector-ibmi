@@ -52,6 +52,8 @@ public class As400SnapshotChangeEventSourceMemberlessTest {
         }
         final MainConnectionProvidingConnectionFactory<As400JdbcConnection> factory = mock(MainConnectionProvidingConnectionFactory.class);
         when(factory.mainConnection()).thenReturn(connection);
+        // core builds the row count statement on the connection, which a mock would leave null
+        doReturn("SELECT COUNT(1) FROM \"LIB1\".\"T1\"").when(connection).buildSelectRowCount(any());
         return new As400SnapshotChangeEventSource(new As400ConnectorConfig(builder.build()),
                 mock(As400RpcConnection.class), factory, mock(As400DatabaseSchema.class),
                 mock(EventDispatcher.class), Clock.SYSTEM, mock(SnapshotProgressListener.class),
