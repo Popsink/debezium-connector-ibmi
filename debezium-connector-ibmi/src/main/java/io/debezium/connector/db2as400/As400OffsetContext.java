@@ -21,6 +21,7 @@ import io.debezium.connector.SnapshotRecord;
 import io.debezium.ibmi.db2.journal.retrieve.JournalProcessedPosition;
 import io.debezium.ibmi.db2.journal.retrieve.JournalReceiver;
 import io.debezium.ibmi.db2.journal.retrieve.UntaggedDecisions;
+import io.debezium.ibmi.db2.journal.retrieve.rjne0200.EntryHeader;
 import io.debezium.pipeline.CommonOffsetContext;
 import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
 import io.debezium.pipeline.source.snapshot.incremental.SignalBasedIncrementalSnapshotContext;
@@ -145,15 +146,31 @@ public class As400OffsetContext extends CommonOffsetContext<SourceInfo> {
     }
 
     /**
-     * @param member the physical file member the entry belongs to; an empty name (entry with no member) is
-     *            published as {@code null}
+    /**
+     * Stamps the source info block from the journal entry being dispatched. The read position
+     * lags by one scanned entry at dispatch time, so the entry itself is the only correct source
+     * for {@code source.sequence} and, across a receiver rollover, for the receiver name and
+     * library. Entries that do not name a receiver, which is the common case, fall back to the
+     * position's receiver. The entry's member is published as {@code null} when it names none.
      */
-    public void updateSourceInfo(Instant timestamp, BigInteger rrn, String member) {
+    public void updateSourceInfo(EntryHeader entryHeader) {
+        if (entryHeader.hasReceiver()) {
+            updateSourceInfo(entryHeader.getSequenceNumber(), entryHeader.getReceiver(), entryHeader.getReceiverLibrary(), entryHeader.getTime(),
+                    entryHeader.getRelativeRecordNumber(), entryHeader.getMember());
+        }
+        else {
+            updateSourceInfo(entryHeader.getSequenceNumber(), position.getReceiver().name(), position.getReceiver().library(), entryHeader.getTime(),
+                    entryHeader.getRelativeRecordNumber(), entryHeader.getMember());
+        }
+    }
+
+    private void updateSourceInfo(BigInteger sequence, String receiver, String receiverLibrary, Instant timestamp, BigInteger rrn,
+                                  String member) {
         sourceInfo.setSourceTime(timestamp);
-        sourceInfo.setReceiver(position.getReceiver().name());
-        sourceInfo.setReceiverLib(position.getReceiver().library());
-        sourceInfo.setSequence(position.getOffset().toString());
-        sourceInfo.setRrn(String.valueOf(rrn));
+        sourceInfo.setReceiver(receiver);
+        sourceInfo.setReceiverLib(receiverLibrary);
+        sourceInfo.setSequence(sequence.toString());
+        sourceInfo.setRrn(rrn == null ? null : rrn.toString());
         sourceInfo.setMember(member == null || member.isEmpty() ? null : member);
     }
 
@@ -164,10 +181,9 @@ public class As400OffsetContext extends CommonOffsetContext<SourceInfo> {
 
     @Override
     public void event(DataCollectionId collectionId, Instant timestamp) {
-        sourceInfo.setSourceTime(timestamp);
-        sourceInfo.setReceiver(position.getReceiver().name());
-        sourceInfo.setReceiverLib(position.getReceiver().library());
-        sourceInfo.setSequence(position.getOffset().toString());
+        // snapshot rows are read via SELECT and have no journal entry of their own,
+        // so the processed position is the correct source here
+        updateSourceInfo(position.getOffset(), position.getReceiver().name(), position.getReceiver().library(), timestamp, null, null);
         // sourceInfo.tableEvent((TableId) collectionId);
     }
 

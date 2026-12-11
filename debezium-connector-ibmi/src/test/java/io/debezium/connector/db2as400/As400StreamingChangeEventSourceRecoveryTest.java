@@ -45,6 +45,7 @@ import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.ChangeEventSource.ChangeEventSourceContext;
 import io.debezium.relational.TableId;
+import io.debezium.service.spi.ServiceRegistry;
 import io.debezium.util.Clock;
 
 import ch.qos.logback.classic.Level;
@@ -143,6 +144,8 @@ class As400StreamingChangeEventSourceRecoveryTest {
 
         @SuppressWarnings("unchecked")
         final EventDispatcher<As400Partition, TableId> dispatcher = mock(EventDispatcher.class);
+        // no service registered: the offset activity monitor lookup falls back to its no-op
+        when(config.getServiceRegistry()).thenReturn(mock(ServiceRegistry.class));
         return new As400StreamingChangeEventSource(config, dataConnection, jdbcConnection, dispatcher,
                 mock(ErrorHandler.class), clock, mock(As400DatabaseSchema.class), new SnapshotActivity());
     }

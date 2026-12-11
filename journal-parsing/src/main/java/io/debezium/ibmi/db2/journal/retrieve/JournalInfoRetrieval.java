@@ -249,7 +249,6 @@ public class JournalInfoRetrieval {
             log.error("unable to retrieve journal cache wait time defaulting to 30 seconds", e);
             return 30000L;
         }
-
     }
 
     /**

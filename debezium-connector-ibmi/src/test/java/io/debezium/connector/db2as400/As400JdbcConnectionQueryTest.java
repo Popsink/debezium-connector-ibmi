@@ -33,7 +33,7 @@ public class As400JdbcConnectionQueryTest {
     void boundary_probe_is_hinted_with_optimize_for_one_row() {
         // Given - a boundary probe for a large-table chunk key at a high offset
         String sql = connection.buildSelectPrimaryKeyBoundaries(
-                new TableId(null, "DTEST", "BIG"), 40_396_206L, "K1, K2, K3, K4", "K1, K2, K3, K4");
+                new TableId(null, "DTEST", "BIG"), 40_396_206L, "K1, K2, K3, K4", "K1, K2, K3, K4", null);
 
         // Then - the core OFFSET/FETCH probe is preserved and steered toward a first-row plan so the
         // governor estimate stays under QQRYTIMLMT instead of assuming a full sort (SQL0666).

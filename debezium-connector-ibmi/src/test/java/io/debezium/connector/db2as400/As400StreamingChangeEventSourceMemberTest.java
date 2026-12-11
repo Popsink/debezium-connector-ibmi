@@ -114,6 +114,7 @@ public class As400StreamingChangeEventSourceMemberTest {
         when(eheader.getMember()).thenReturn(entry.member());
         when(eheader.getRelativeRecordNumber()).thenReturn(BigInteger.valueOf(entry.rrn()));
         when(eheader.getTime()).thenReturn(ENTRY_TIME);
+        when(eheader.getSequenceNumber()).thenReturn(BigInteger.valueOf(entry.rrn()));
         // commit cycle 0: not under commitment control, so each change is dispatched immediately
         when(eheader.getCommitCycle()).thenReturn(BigInteger.ZERO);
         return eheader;

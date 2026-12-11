@@ -97,6 +97,18 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
      */
     public static final Field SECURE = Field.create("secure", "secure", "use secure connection", true);
 
+    public static final Field JOURNAL_TRUSTSTORE = Field.create("journal.ssl.truststore.location")
+            .withDisplayName("Journal TLS truststore location")
+            .withType(Type.STRING)
+            .withImportance(Importance.LOW)
+            .withDescription("Path to the truststore used by the secure journal connection. If unset, JVM default trust is used.");
+
+    public static final Field JOURNAL_TRUSTSTORE_PASSWORD = Field.create("journal.ssl.truststore.password")
+            .withDisplayName("Journal TLS truststore password")
+            .withType(Type.PASSWORD)
+            .withImportance(Importance.LOW)
+            .withDescription("Password for the journal TLS truststore.");
+
     /**
      * The timeout to use for sockets
      */
@@ -113,6 +125,12 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
 
     public static final Field TO_CCSID = Field.create("to.ccsid", "to ccsid",
             "when the table indicates the from_ccsid translate to this to_ccsid setting", -1);
+
+    /**
+     * the jt400 jdbc driver property name (passed through as driver.translate binary) that controls
+     * whether CHAR/VARCHAR FOR BIT DATA columns are returned as decoded text rather than raw bytes
+     */
+    public static final String TRANSLATE_BINARY_PROPERTY = "translate binary";
 
     public static final Field DIAGNOSTICS_FOLDER = Field.create("diagnostics.folder",
             "folder to dump failed decodings to", "used when there is a decoding failure to aid diagnostics");
@@ -582,8 +600,27 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
         return config.getInteger(TO_CCSID);
     }
 
+    /**
+     * the jt400 driver's "translate binary" connection property - when true the driver decodes
+     * CHAR/VARCHAR FOR BIT DATA columns as text instead of raw bytes during snapshot. CDC streaming
+     * must mirror this so that journal entries are not decoded as text when the snapshot would have
+     * returned raw bytes (and vice versa).
+     */
+    public boolean getTranslateBinary() {
+        final Configuration driverConfig = this.config.subset(CommonConnectorConfig.DRIVER_CONFIG_PREFIX, true);
+        return driverConfig.getBoolean(TRANSLATE_BINARY_PROPERTY, false);
+    }
+
     public boolean isSecure() {
         return config.getBoolean(SECURE);
+    }
+
+    public String getJournalTruststore() {
+        return config.getString(JOURNAL_TRUSTSTORE);
+    }
+
+    public String getJournalTruststorePassword() {
+        return config.getString(JOURNAL_TRUSTSTORE_PASSWORD);
     }
 
     public String diagnosticsFolder() {
@@ -665,7 +702,7 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
 
     public static Field.Set ALL_FIELDS = Field.setOf(JdbcConfiguration.HOSTNAME, USER, PASSWORD, SCHEMA, BUFFER_SIZE,
             RelationalDatabaseConnectorConfig.SNAPSHOT_SELECT_STATEMENT_OVERRIDES_BY_TABLE, SOCKET_TIMEOUT,
-            MAX_SERVER_SIDE_ENTRIES, TOPIC_NAMING_STRATEGY, FROM_CCSID, TO_CCSID, SECURE,
+            MAX_SERVER_SIDE_ENTRIES, TOPIC_NAMING_STRATEGY, FROM_CCSID, TO_CCSID, SECURE, JOURNAL_TRUSTSTORE, JOURNAL_TRUSTSTORE_PASSWORD,
             DIAGNOSTICS_FOLDER, TRIM_NON_XML_CHARSEQUENCE_FIELD_MODE, JOURNAL_CACHE_ADDITIONAL_DELAY, TRANSACTION_MGMT_ENABLED,
             UNAVAILABLE_POSITION_RECOVERY, SNAPSHOT_QUERY_TIME_LIMIT, MAX_RETRIEVAL_TIMEOUT, BLOCKING_SNAPSHOT_PAUSE_TIMEOUT, JOURNAL_LOCK_TIMEOUT,
             CONNECTION_RETRY_TIMEOUT,
@@ -675,9 +712,9 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
     public static ConfigDef configDef() {
         final ConfigDef c = RelationalDatabaseConnectorConfig.CONFIG_DEFINITION.edit()
                 .name("ibmi")
-                .type(
+                .group(Field.Group.CONNECTION,
                         HOSTNAME, USER, PASSWORD, SCHEMA, BUFFER_SIZE,
-                        SOCKET_TIMEOUT, FROM_CCSID, TO_CCSID, SECURE,
+                        SOCKET_TIMEOUT, FROM_CCSID, TO_CCSID, SECURE, JOURNAL_TRUSTSTORE, JOURNAL_TRUSTSTORE_PASSWORD,
                         DIAGNOSTICS_FOLDER, TRIM_NON_XML_CHARSEQUENCE_FIELD_MODE, JOURNAL_CACHE_ADDITIONAL_DELAY, TRANSACTION_MGMT_ENABLED,
                         UNAVAILABLE_POSITION_RECOVERY, SNAPSHOT_QUERY_TIME_LIMIT, MAX_RETRIEVAL_TIMEOUT, BLOCKING_SNAPSHOT_PAUSE_TIMEOUT, JOURNAL_LOCK_TIMEOUT,
                         CONNECTION_RETRY_TIMEOUT,
@@ -685,9 +722,10 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
                         POINTER_HANDLE_THRESHOLD, JOURNAL_PREFETCH, JOURNAL_READ_CONNECTIONS_MAX, JOURNAL_READ_CONNECTIONS_INITIAL,
                         JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS, DDS_KEY_REQUIRE_UNIQUE,
                         CONNECTION_PROBE_TIMEOUT_MS)
-                .connector(
-                        SCHEMA_NAME_ADJUSTMENT_MODE)
-                .events(
+                .group(Field.Group.CONNECTOR_SNAPSHOT,
+                        SNAPSHOT_MODE)
+                .group(Field.Group.CONNECTOR,
+                        SCHEMA_NAME_ADJUSTMENT_MODE,
                         As400OffsetContext.EVENT_SEQUENCE_FIELD,
                         As400OffsetContext.RECEIVER_FIELD,
                         As400OffsetContext.RECEIVER_LIBRARY_FIELD,
@@ -698,7 +736,7 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
 
     public static final Field SNAPSHOT_MODE = Field.create("snapshot.mode")
             .withDisplayName("Snapshot mode")
-            .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR_SNAPSHOT, 0))
+            .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR_SNAPSHOT))
             .withEnum(SnapshotMode.class, SnapshotMode.INITIAL)
             .withWidth(Width.SHORT)
             .withImportance(Importance.MEDIUM)
