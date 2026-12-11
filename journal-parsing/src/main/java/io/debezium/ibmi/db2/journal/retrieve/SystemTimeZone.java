@@ -36,7 +36,7 @@ public class SystemTimeZone {
     private static final Logger log = LoggerFactory.getLogger(SystemTimeZone.class);
 
     /** How long a fixed offset is trusted: an entry can be off by an hour for at most this long after a DST change. */
-    static final long REFRESH_MS = TimeUnit.MINUTES.toMillis(5);
+    static final long REFRESH_MS = TimeUnit.MINUTES.toMillis(120);
 
     /** Reads {@code QUTCOFFSET}, e.g. {@code +0100}; replaceable in tests. */
     interface OffsetReader {
