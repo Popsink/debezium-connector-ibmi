@@ -580,6 +580,10 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
         if (longToSystemTableName.containsKey(longKey)) {
             return longToSystemTableName.get(longKey);
         }
+        else if (systemToLongTableName.containsKey(longKey)) {
+            // a system name already resolved, as a system-named include entry is (#4600): no table carries it as its long name
+            return Optional.of(longTableName);
+        }
         else {
             try {
                 String systemName = prepareQueryAndMap(GET_SYSTEM_TABLE_NAME,
@@ -605,7 +609,8 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
                 final String systemName = longTableName;
                 final String systemKey = String.format("%s.%s", schemaName, systemName);
                 longToSystemTableName.put(longKey, Optional.of(systemName));
-                systemToLongTableName.put(systemKey, longTableName);
+                // a guess never overwrites what the catalog said: the long name a system-named id reads the catalog by
+                systemToLongTableName.putIfAbsent(systemKey, longTableName);
                 return Optional.of(systemName);
             }
         }

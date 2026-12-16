@@ -70,6 +70,22 @@ class As400JdbcConnectionTableNamingTest {
     }
 
     @Test
+    void aSystemNamedIncludeEntryResolvesToItselfAndKeepsItsLongName() throws Exception {
+        // Given the prefetch resolved the entry, and a catalog with no table whose long name is CUSTMST (PUB400, #4600)
+        final As400JdbcConnection connection = connection(TableNamingConvention.SYSTEM, new String[]{ "CUSTMST", "CustomerMaster", "T" });
+        doAnswer(invocation -> {
+            throw new IllegalStateException("Could not retrieve system table name");
+        }).when(connection).prepareQueryAndMap(anyString(), any(), any());
+        connection.getAllSystemNames("LIB", Set.of("CUSTMST"));
+
+        // When the journal filters resolve the entry as they resolve every include entry
+        assertThat(connection.getSystemName("LIB", "CUSTMST")).contains("CUSTMST");
+
+        // Then the catalog is still read under the long name: the snapshot finds the table's structure
+        assertThat(connection.catalogId(CUSTMST)).isEqualTo(CUSTOMER_MASTER);
+    }
+
+    @Test
     void systemNamingCapturesATableUnderItsSystemNameAndReadsTheCatalogUnderItsLongOne() throws Exception {
         final As400JdbcConnection connection = connection(TableNamingConvention.SYSTEM, new String[]{ "CUSTMST", "CustomerMaster", "T" });
         // the include list names it by its system name; the prefetch matches either
