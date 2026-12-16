@@ -414,12 +414,15 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
     private BlockingReceiverConsumer processJournalEntries(As400Partition partition, As400OffsetContext offsetContext)
             throws IOException, SQLNonTransientConnectionException {
         return (nextOffset, r, eheader) -> {
-            String longName = eheader.getFile();
-            try {
-                longName = jdbcConnection.getLongName(eheader.getLibrary(), eheader.getFile());
-            }
-            catch (final IllegalStateException e) {
-                log.error("failed to look up long name", e);
+            // the journal names the file by its system name, which system naming captures it under as is
+            String tableName = eheader.getFile();
+            if (!jdbcConnection.isSystemNaming()) {
+                try {
+                    tableName = jdbcConnection.getLongName(eheader.getLibrary(), eheader.getFile());
+                }
+                catch (final IllegalStateException e) {
+                    log.error("failed to look up long name", e);
+                }
             }
             try {
                 final JournalEntryType journalEntryType = eheader.getJournalEntryType();
@@ -429,7 +432,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
                     return;
                 }
 
-                final TableId tableId = new TableId(database, eheader.getLibrary(), longName);
+                final TableId tableId = new TableId(database, eheader.getLibrary(), tableName);
                 // the converters may alter a value of this row long after this entry, once its commit arrives
                 final RowAttribution row = RowAttribution.ofJournalEntry(tableId, eheader);
 
@@ -567,7 +570,7 @@ public class As400StreamingChangeEventSource implements StreamingChangeEventSour
             }
             catch (final Exception e) {
                 // same line as the throwable, so the dead-letter record carries the row bytes
-                log.error("Failed to process record at offset = " + eheader.getSequenceNumber() + "  in table = " + longName +
+                log.error("Failed to process record at offset = " + eheader.getSequenceNumber() + "  in table = " + tableName +
                         " at RRN = " + eheader.getRelativeRecordNumber() + " [journalCode = " + eheader.getJournalCode() + ", journalEntryType = "
                         + eheader.getJournalEntryType() + "], " +
                         "skipping and dumping diagnostics if enabled ... record image (hex) = "

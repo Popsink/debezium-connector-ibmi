@@ -91,12 +91,13 @@ public class As400DatabaseSchema extends RelationalDatabaseSchema implements Sch
         return oti;
     }
 
-    // assume always long name - only called from snapshotting
+    // a long name, or a system one under system naming - only called from snapshotting
     public void addSchema(Table table) {
         final TableId id = table.id();
 
-        // save for decoding
-        final Optional<String> systemTableNameOpt = jdbcConnection.getSystemName(id.schema(), id.table());
+        // save for decoding, which the journal keys by system name
+        final Optional<String> systemTableNameOpt = jdbcConnection.isSystemNaming() ? Optional.of(id.table())
+                : jdbcConnection.getSystemName(id.schema(), id.table());
         systemTableNameOpt.map(systemTableName -> {
             final TableInfo tableInfo = schemaInfoConversion.table2TableInfo(table);
             return map.put(toKey(id.catalog(), id.schema(), systemTableName), tableInfo);
