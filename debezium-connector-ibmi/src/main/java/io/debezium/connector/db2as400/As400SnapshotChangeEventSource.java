@@ -42,6 +42,8 @@ import io.debezium.relational.RelationalSnapshotChangeEventSource;
 import io.debezium.relational.SnapshotChangeRecordEmitter;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
+import io.debezium.relational.Tables;
+import io.debezium.relational.Tables.TableFilter;
 import io.debezium.schema.DataCollectionSchema;
 import io.debezium.schema.SchemaChangeEvent;
 import io.debezium.schema.SchemaChangeEvent.SchemaChangeEventType;
@@ -246,7 +248,9 @@ public class As400SnapshotChangeEventSource
         final String databaseName = jdbcConnection.getRealDatabaseName();
         final Set<TableId> tables = new LinkedHashSet<>();
         for (final String schema : connectorConfig.getCaptureSchemas()) {
-            tables.addAll(jdbcConnection.readTableNames(databaseName, schema, null, new String[]{ "TABLE" }));
+            for (final TableId catalogId : jdbcConnection.readTableNames(databaseName, schema, null, new String[]{ "TABLE" })) {
+                tables.add(jdbcConnection.capturedId(catalogId));
+            }
         }
         if (connectorConfig.skipUncapturableTables()) {
             dropMemberlessFiles(tables);
@@ -379,9 +383,11 @@ public class As400SnapshotChangeEventSource
 
             log.info("Reading structure of schema '{}'", schema);
 
+            // the catalog lists long names; under system naming the filter holds the names tables are captured by
+            final TableFilter eligible = connectorConfig.getTableFilters().eligibleDataCollectionFilter();
+            final TableFilter filter = jdbcConnection.isSystemNaming() ? id -> eligible.isIncluded(jdbcConnection.capturedId(id)) : eligible;
             jdbcConnection.readSchema(snapshotContext.tables, // use snapshotContext.capturedSchemaTables?
-                    jdbcConnection.getRealDatabaseName(), schema,
-                    connectorConfig.getTableFilters().eligibleDataCollectionFilter(), null, false);
+                    jdbcConnection.getRealDatabaseName(), schema, filter, null, false);
 
             try {
                 // scoped to this schema's captured tables for the same reason as the read above: the
@@ -399,7 +405,7 @@ public class As400SnapshotChangeEventSource
         }
 
         for (final TableId id : snapshotContext.capturedTables) {
-            final Table table = snapshotContext.tables.forTable(id);
+            final Table table = capturedTable(snapshotContext.tables, id);
             if (table == null) {
                 log.error("table schema not found for {}", id, new Exception("missing table definition"));
             }
@@ -407,6 +413,23 @@ public class As400SnapshotChangeEventSource
                 schema.addSchema(table);
             }
         }
+    }
+
+    /**
+     * The table read under its catalog (long) id, moved to the id it is captured under: the same under long naming.
+     * Its key was read under the long name, which is the only one jt400's metadata and the unique-index lookup know.
+     */
+    private Table capturedTable(Tables tables, TableId id) {
+        final TableId catalogId = jdbcConnection.catalogId(id);
+        final Table table = tables.forTable(catalogId);
+        if (table == null || catalogId.equals(id)) {
+            return table;
+        }
+        final Table captured = table.edit().tableId(id).create();
+        tables.removeTable(catalogId);
+        // overwriteTable answers the table it replaced, none here
+        tables.overwriteTable(captured);
+        return captured;
     }
 
     @Override

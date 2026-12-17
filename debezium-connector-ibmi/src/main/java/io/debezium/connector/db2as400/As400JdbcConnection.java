@@ -34,6 +34,7 @@ import com.ibm.as400.access.AS400JDBCDriverForcedCcsid;
 import com.ibm.as400.access.AS400JDBCDriverRegistration;
 
 import io.debezium.config.Configuration;
+import io.debezium.connector.db2as400.As400ConnectorConfig.TableNamingConvention;
 import io.debezium.connector.db2as400.conversion.UntaggedText;
 import io.debezium.ibmi.db2.journal.retrieve.Connect;
 import io.debezium.ibmi.db2.journal.retrieve.DdsKeys;
@@ -58,6 +59,7 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
     private final int toCcsid;
     /** See {@link As400ConnectorConfig#DDS_KEY_REQUIRE_UNIQUE}. */
     private final boolean requireUniqueDdsKey;
+    private final TableNamingConvention tableNamingConvention;
     private final DdsKeys.Reader ddsKeyReader = new DdsKeys.Reader();
     private boolean registered = false;
     /** Set by the schema, which owns the decoder; null until then, when no column is read as text. */
@@ -160,6 +162,7 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
         this.fromCcsid = config.getInteger(As400ConnectorConfig.FROM_CCSID);
         this.toCcsid = config.getInteger(As400ConnectorConfig.TO_CCSID);
         this.requireUniqueDdsKey = config.getBoolean(As400ConnectorConfig.DDS_KEY_REQUIRE_UNIQUE);
+        this.tableNamingConvention = TableNamingConvention.of(config.getString(As400ConnectorConfig.TABLE_NAMING_CONVENTION));
         this.validationTimeoutMs = config.getInteger(As400ConnectorConfig.CONNECTION_PROBE_TIMEOUT_MS);
         this.config = config;
         realDatabaseName = retrieveRealDatabaseName();
@@ -532,6 +535,8 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
                         longToSystemTableName.put(longKey, Optional.of(systemName));
                         final String shortKey = String.format("%s.%s", schemaName, systemName);
                         systemToLongTableName.put(shortKey, tableName);
+                        // the journal names a delimited system name bare, and so does a system-named TableId
+                        systemToLongTableName.put(String.format("%s.%s", schemaName, systemName.replace("\"", "")), tableName);
                         if (tableType != null) {
                             tableTypeByUpperName.put(typeKey(schemaName, tableName), tableType);
                             tableTypeByUpperName.put(typeKey(schemaName, systemName.replace("\"", "")), tableType);
@@ -542,10 +547,42 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
         return fetched[0];
     }
 
+    public boolean isSystemNaming() {
+        return tableNamingConvention == TableNamingConvention.SYSTEM;
+    }
+
+    /**
+     * The id a table the catalog names by its long name is captured under. Under {@code system} its system name,
+     * read from the cache only: the start-up prefetch of the include list ({@link #shortIncludes}) resolved every
+     * captured table, so a miss is a table nobody captures and must not cost a catalog round trip (#71). It keeps
+     * its long id, which no system-named include entry matches.
+     */
+    public TableId capturedId(TableId catalogId) {
+        if (!isSystemNaming()) {
+            return catalogId;
+        }
+        final Optional<String> systemName = longToSystemTableName.getOrDefault(
+                String.format("%s.%s", catalogId.schema(), catalogId.table()), Optional.empty());
+        return systemName.map(name -> new TableId(catalogId.catalog(), catalogId.schema(), name.replace("\"", "")))
+                .orElse(catalogId);
+    }
+
+    /** The id the catalog (jt400's metadata, {@code QSYS2} by {@code TABLE_NAME}) knows a captured table by. */
+    public TableId catalogId(TableId capturedId) {
+        if (!isSystemNaming()) {
+            return capturedId;
+        }
+        return new TableId(capturedId.catalog(), capturedId.schema(), getLongName(capturedId.schema(), capturedId.table()));
+    }
+
     public Optional<String> getSystemName(String schemaName, String longTableName) {
         final String longKey = String.format("%s.%s", schemaName, longTableName);
         if (longToSystemTableName.containsKey(longKey)) {
             return longToSystemTableName.get(longKey);
+        }
+        else if (systemToLongTableName.containsKey(longKey)) {
+            // a system name already resolved, as a system-named include entry is (#4600): no table carries it as its long name
+            return Optional.of(longTableName);
         }
         else {
             try {
@@ -572,7 +609,8 @@ public class As400JdbcConnection extends JdbcConnection implements Connect<Conne
                 final String systemName = longTableName;
                 final String systemKey = String.format("%s.%s", schemaName, systemName);
                 longToSystemTableName.put(longKey, Optional.of(systemName));
-                systemToLongTableName.put(systemKey, longTableName);
+                // a guess never overwrites what the catalog said: the long name a system-named id reads the catalog by
+                systemToLongTableName.putIfAbsent(systemKey, longTableName);
                 return Optional.of(systemName);
             }
         }

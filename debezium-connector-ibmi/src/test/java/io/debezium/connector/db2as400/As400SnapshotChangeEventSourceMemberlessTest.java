@@ -8,6 +8,7 @@ package io.debezium.connector.db2as400;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -61,6 +62,8 @@ public class As400SnapshotChangeEventSourceMemberlessTest {
     private void discovered(TableId... tables) throws SQLException {
         doReturn("RDB").when(connection).getRealDatabaseName();
         doReturn(new LinkedHashSet<>(List.of(tables))).when(connection).readTableNames(any(), any(), any(), any());
+        // long naming: a table is captured under the id the catalog lists it by
+        doAnswer(invocation -> invocation.getArgument(0)).when(connection).capturedId(any());
     }
 
     @Test

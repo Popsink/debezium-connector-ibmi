@@ -5,6 +5,8 @@
  */
 package io.debezium.connector.db2as400;
 
+import java.sql.SQLException;
+
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.notification.NotificationService;
@@ -14,6 +16,7 @@ import io.debezium.pipeline.source.spi.SnapshotProgressListener;
 import io.debezium.pipeline.spi.ChangeRecordEmitter;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.schema.DatabaseSchema;
 import io.debezium.util.Clock;
@@ -26,6 +29,7 @@ import io.debezium.util.Clock;
 class As400IncrementalSnapshotChangeEventSource extends SignalBasedIncrementalSnapshotChangeEventSource<As400Partition, TableId> {
 
     private final Clock clock;
+    private final As400JdbcConnection as400Connection;
 
     As400IncrementalSnapshotChangeEventSource(RelationalDatabaseConnectorConfig config, JdbcConnection jdbcConnection,
                                               EventDispatcher<As400Partition, TableId> dispatcher, DatabaseSchema<?> databaseSchema,
@@ -34,6 +38,15 @@ class As400IncrementalSnapshotChangeEventSource extends SignalBasedIncrementalSn
                                               NotificationService<As400Partition, ? extends OffsetContext> notificationService) {
         super(config, jdbcConnection, dispatcher, databaseSchema, clock, progressListener, dataChangeEventListener, notificationService);
         this.clock = clock;
+        this.as400Connection = (As400JdbcConnection) jdbcConnection;
+    }
+
+    /** Reads a table the catalog knows by its long name, then hands it back under the id it is captured by. */
+    @Override
+    protected Table readSchemaForTable(TableId tableId) throws SQLException {
+        final TableId catalogId = as400Connection.catalogId(tableId);
+        final Table table = super.readSchemaForTable(catalogId);
+        return catalogId.equals(tableId) ? table : table.edit().tableId(tableId).create();
     }
 
     @Override

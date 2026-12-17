@@ -310,6 +310,21 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
                     "for data change, schema change, transaction, heartbeat event etc.")
             .withDefault(HostnamePrefixNamingScheme.class.getName());
 
+    /**
+     * The name a captured table goes by: its {@code TableId}, so its topic and the destination named after it
+     * (Popsink/data-plane#4600). Catalog lookups stay on the long name whatever this says. A source captures
+     * under one convention for life: switching it re-identifies every table already captured.
+     */
+    public static final Field TABLE_NAMING_CONVENTION = Field.create("table.naming.convention")
+            .withDisplayName("Table naming convention")
+            .withEnum(TableNamingConvention.class, TableNamingConvention.LONG)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.MEDIUM)
+            .withDescription("The name a captured table is identified by, in its topic and its schema: 'long' (default), its "
+                    + "SQL name, or 'system', its system (short, at most 10 characters) name. Under 'system', "
+                    + "table.include.list must name tables by their system name. Choose it once, when the source is "
+                    + "created: switching it renames every captured table.");
+
     public static final Field TRIM_NON_XML_CHARSEQUENCE_FIELD_MODE = Field.create("trim.non.xml.charsequence.field.mode")
             .withDisplayName("Trim Non-XML Charsequence Field Mode")
             .withEnum(CharSequenceTrimMode.class, CharSequenceTrimMode.BOTH)
@@ -626,6 +641,10 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
         return config.getInteger(JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS);
     }
 
+    public TableNamingConvention getTableNamingConvention() {
+        return TableNamingConvention.of(config.getString(TABLE_NAMING_CONVENTION));
+    }
+
     public boolean isUniqueDdsKeyRequired() {
         return config.getBoolean(DDS_KEY_REQUIRE_UNIQUE);
     }
@@ -670,7 +689,8 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
             UNAVAILABLE_POSITION_RECOVERY, SNAPSHOT_QUERY_TIME_LIMIT, MAX_RETRIEVAL_TIMEOUT, BLOCKING_SNAPSHOT_PAUSE_TIMEOUT, JOURNAL_LOCK_TIMEOUT,
             CONNECTION_RETRY_TIMEOUT,
             ERRORS_TOLERANCE, LOB_FETCH, POINTER_HANDLE_THRESHOLD, JOURNAL_PREFETCH, JOURNAL_READ_CONNECTIONS_MAX,
-            JOURNAL_READ_CONNECTIONS_INITIAL, JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS, DDS_KEY_REQUIRE_UNIQUE, CONNECTION_PROBE_TIMEOUT_MS);
+            JOURNAL_READ_CONNECTIONS_INITIAL, JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS, DDS_KEY_REQUIRE_UNIQUE, CONNECTION_PROBE_TIMEOUT_MS,
+            TABLE_NAMING_CONVENTION);
 
     public static ConfigDef configDef() {
         final ConfigDef c = RelationalDatabaseConnectorConfig.CONFIG_DEFINITION.edit()
@@ -684,7 +704,7 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
                         LOB_FETCH,
                         POINTER_HANDLE_THRESHOLD, JOURNAL_PREFETCH, JOURNAL_READ_CONNECTIONS_MAX, JOURNAL_READ_CONNECTIONS_INITIAL,
                         JOURNAL_READ_CONNECTIONS_BACKLOG_BUFFERS, DDS_KEY_REQUIRE_UNIQUE,
-                        CONNECTION_PROBE_TIMEOUT_MS)
+                        CONNECTION_PROBE_TIMEOUT_MS, TABLE_NAMING_CONVENTION)
                 .connector(
                         SCHEMA_NAME_ADJUSTMENT_MODE)
                 .events(
@@ -878,6 +898,41 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
      * How much of the include list the connector insists on being able to capture before it starts. The
      * default is strict: a configured table that silently never streams is worse than a visible failure.
      */
+    /** See {@link #TABLE_NAMING_CONVENTION}. */
+    public enum TableNamingConvention implements EnumeratedValue {
+
+        LONG("long"),
+
+        SYSTEM("system");
+
+        private final String value;
+
+        TableNamingConvention(String value) {
+            this.value = value;
+        }
+
+        @Override
+        public String getValue() {
+            return value;
+        }
+
+        /**
+         * Absent is {@code long}; an unknown value is refused rather than read as {@code long}, which would
+         * capture a source meant to go by system names under long ones without a word.
+         */
+        public static TableNamingConvention of(String value) {
+            if (value == null || value.isBlank()) {
+                return LONG;
+            }
+            for (final TableNamingConvention option : values()) {
+                if (option.getValue().equalsIgnoreCase(value.trim())) {
+                    return option;
+                }
+            }
+            throw new IllegalArgumentException("table.naming.convention must be 'long' or 'system', not '" + value + "'");
+        }
+    }
+
     public enum ErrorsTolerance implements EnumeratedValue {
 
         NONE("none"),
@@ -932,6 +987,8 @@ public class As400ConnectorConfig extends RelationalDatabaseConnectorConfig {
         JdbcConfiguration.Builder dbFromConfig = JdbcConfiguration.create();
         dbFromConfig.with("secure", Boolean.toString(isSecure()));
         dbFromConfig.with(CONNECTION_PROBE_TIMEOUT_MS.name(), Integer.toString(config.getInteger(CONNECTION_PROBE_TIMEOUT_MS)));
+        // the connection is what turns a catalog name into the name a table is captured under
+        dbFromConfig.with(TABLE_NAMING_CONVENTION.name(), getTableNamingConvention().getValue());
         int fromCcsid = getFromCcsid();
         if (fromCcsid != -1) {
             dbFromConfig.with("from.ccsid", Integer.toString(fromCcsid));
